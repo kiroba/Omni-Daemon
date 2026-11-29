@@ -414,6 +414,10 @@ PAIR_BAD_INPUT = "Type the 6-digit code, or paste the pairing text."
 PAIR_TEXT_COPIED = "Pairing text copied."
 PAIR_EXAMPLE = "123 456"
 PAIR_NEEDS_UPDATE = "This node is too old to pair (needs daemon v8.24.0 or newer)."
+PAIR_SCAN = "Scan a code"
+PAIR_SCAN_PROMPT = "Point the camera at the pairing code on the other device."
+PAIR_SCAN_NOT_OMNI = "That's not an Omni pairing code."
+PAIR_CAMERA_OFF = "Camera is off for Omni Node. Type the code instead, or allow the camera in Settings."
 QUIET_NETWORK_OFF = "Quiet mode: off (turn on Network first)"
 
 # ---- Check for updates ----
