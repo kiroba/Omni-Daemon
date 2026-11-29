@@ -14,7 +14,8 @@ to it instead (then the Network switch can't stop it; the card says so).
 
 Only the standard library is required (tkinter). Optional: `pip install pystray pillow` for a tray icon
 with a status colour and Open / Pause / Quit (issue #80); `pip install qrcode` (pure Python) to also draw
-the pairing QR code. Settings: ~/.omni/node_settings.json (shared with the core; the old
+the pairing QR code; `pip install opencv-python-headless==4.10.0.84` for Scan a code (camera, only
+while scanning; see omni_node_camera.py). Settings: ~/.omni/node_settings.json (shared with the core; the old
 ~/.omni/node_desktop.json is carried over on first start).
 """
 import os
@@ -40,6 +41,14 @@ PEER_REPOST_S = C.PEER_REPOST_S
 REFRESH_MS = 3000
 APP_NAME = "OmniNode"
 BUTTON_BG, BUTTON_BG_ACTIVE = "#2A2A2A", "#3A3A3A"
+
+
+def _camera_available() -> bool:
+    try:
+        import omni_node_camera
+    except Exception:
+        return False
+    return omni_node_camera.available()
 
 
 def qr_matrix(text: str):
@@ -261,6 +270,10 @@ class NodeWindow:
         self.pair_show_btn.pack_configure(side="left", padx=(0, 8))
         self.pair_enter_btn = self._button(prow, w["PAIR_ENTER"], self.pair_enter_dialog)
         self.pair_enter_btn.pack_configure(side="left")
+        self._scan = None          # the running CameraScan, if any (camera open only while it runs)
+        if _camera_available():
+            self.pair_scan_btn = self._button(prow, w["PAIR_SCAN"], self.pair_scan_dialog)
+            self.pair_scan_btn.pack_configure(side="left", padx=(8, 0))
         self.offer_box = tk.Frame(outer, bg=W.CARD, highlightbackground=W.CARD_EDGE, highlightthickness=1,
                                   padx=14, pady=10)
         self.offer_code = tk.Label(self.offer_box, text="", bg=W.CARD, fg=W.TEXT, font=("Consolas", 26, "bold"),
@@ -548,6 +561,100 @@ class NodeWindow:
             return
         self.say(self.w["PAIR_LOOKING"])
         self.act("pair_accept", {"text": text})
+
+    def pair_scan_dialog(self):
+        """Scan a code: the camera opens only now and closes on a read, Cancel, timeout or lost focus."""
+        import queue
+        import omni_node_camera as CAM
+        tk, w = self.tk, self.w
+        if not self.core.network_on:
+            self.say(w["NETWORK_FIRST"])
+            return
+        if self._scan is not None:
+            return
+        frames, done = queue.Queue(maxsize=1), queue.Queue()
+
+        def on_frame(frame):
+            try:
+                b64 = CAM.preview_png_b64(frame)
+            except Exception:
+                b64 = ""
+            if b64:
+                try:
+                    frames.get_nowait()        # keep only the newest frame
+                except queue.Empty:
+                    pass
+                try:
+                    frames.put_nowait(b64)
+                except queue.Full:
+                    pass
+
+        win = tk.Toplevel(self.root)
+        win.title(w["PAIR_SCAN"])
+        win.configure(bg=W.BG)
+        win.transient(self.root)
+        tk.Label(win, text=w["PAIR_SCAN_PROMPT"], bg=W.BG, fg=W.TEXT, font=self.font, wraplength=480,
+                 justify="left").pack(fill="x", padx=12, pady=(10, 6))
+        view = tk.Label(win, bg="#000000", width=60, height=18)
+        view.pack(padx=12)
+        scan = CAM.CameraScan()
+        self._scan = scan
+        cancel = scan.stop
+        self._button(win, w["CANCEL"], cancel).pack_configure(padx=12, pady=(8, 12))
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        win.bind("<Escape>", lambda _e: cancel())
+        img = {"photo": None}
+        started = {"t": None}
+
+        def app_has_focus() -> bool:
+            try:
+                return self.root.focus_get() is not None
+            except Exception:
+                return True             # Tk can't tell (a native dialog has it): don't count it as lost
+
+        def poll():
+            if not done.empty():
+                outcome, text = done.get_nowait()
+                img["photo"] = None
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+                self._scan = None
+                self._scan_finished(outcome, text)
+                return
+            try:
+                b64 = frames.get_nowait()
+                img["photo"] = tk.PhotoImage(data=b64)
+                view.configure(image=img["photo"], width=0, height=0)
+            except queue.Empty:
+                pass
+            except Exception:
+                pass
+            if started["t"] is None:
+                started["t"] = 0
+            started["t"] += 1
+            if started["t"] > 20 and not app_has_focus():   # ~1 s grace for the window to take focus
+                scan.stop()
+            self.root.after(50, poll)
+
+        scan.start(on_frame, lambda outcome, text: done.put((outcome, text)))
+        win.focus_force()
+        self.root.after(50, poll)
+
+    def _scan_finished(self, outcome, text):
+        import omni_node_camera as CAM
+        if outcome == CAM.READ and text:
+            self.say(self.w["PAIR_LOOKING"])
+            self.act("pair_accept", {"text": text})
+            return
+        if outcome == CAM.NOT_OMNI:
+            self.say(self.w["PAIR_SCAN_NOT_OMNI"] + " " + self.w["PAIR_CAMERA_CLOSED"])
+        elif outcome == CAM.NO_CAMERA:
+            self.say(self.w["PAIR_CAMERA_OFF"])
+            self.pair_enter_dialog()
+        else:
+            self.say(self.w["PAIR_CAMERA_CLOSED"])
 
     def pair_remove(self, peer: dict):
         from tkinter import messagebox
