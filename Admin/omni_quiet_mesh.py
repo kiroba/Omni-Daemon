@@ -593,15 +593,55 @@ def _linux_interfaces() -> list:
     return out
 
 
+def _getifaddrs_v4() -> list:
+    """[(ipv4, netmask)] from libc getifaddrs(). Android 11+ blocks the netlink RTM_GETLINK call behind
+    socket.if_nameindex() for apps (it raises), but getifaddrs (RTM_GETADDR) still works there."""
+    import ctypes
+    import ctypes.util
+
+    class _Sockaddr(ctypes.Structure):
+        _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_ubyte * 14)]
+
+    class _SockaddrIn(ctypes.Structure):
+        _fields_ = [("sin_family", ctypes.c_ushort), ("sin_port", ctypes.c_uint16),
+                    ("sin_addr", ctypes.c_ubyte * 4), ("sin_zero", ctypes.c_ubyte * 8)]
+
+    class _Ifaddrs(ctypes.Structure):
+        pass
+    _Ifaddrs._fields_ = [("ifa_next", ctypes.POINTER(_Ifaddrs)), ("ifa_name", ctypes.c_char_p),
+                         ("ifa_flags", ctypes.c_uint), ("ifa_addr", ctypes.POINTER(_Sockaddr)),
+                         ("ifa_netmask", ctypes.POINTER(_Sockaddr))]
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so", use_errno=True)
+    head = ctypes.POINTER(_Ifaddrs)()
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        raise OSError(ctypes.get_errno(), "getifaddrs failed")
+    out = []
+    try:
+        p = head
+        while p:
+            ia = p.contents
+            if ia.ifa_addr and ia.ifa_netmask and ia.ifa_addr.contents.sa_family == socket.AF_INET:
+                a = ctypes.cast(ia.ifa_addr, ctypes.POINTER(_SockaddrIn)).contents
+                m = ctypes.cast(ia.ifa_netmask, ctypes.POINTER(_SockaddrIn)).contents
+                out.append((socket.inet_ntoa(bytes(a.sin_addr)), socket.inet_ntoa(bytes(m.sin_addr))))
+            p = ia.ifa_next
+    finally:
+        libc.freeifaddrs(head)
+    return out
+
+
 def interface_addresses(default_ip: str = None) -> list:
     """[(ipv4, netmask)]. Linux/Android read every interface; elsewhere (Windows, macOS) the host's
     addresses are used with an assumed /24, which matches nearly every home and office Wi-Fi."""
     found = []
     if sys.platform.startswith(("linux", "android")):
-        try:
-            found = _linux_interfaces()
-        except (OSError, ImportError, AttributeError):
-            found = []
+        for reader in (_getifaddrs_v4, _linux_interfaces):
+            try:
+                found = reader()
+            except (OSError, ImportError, AttributeError, ValueError, TypeError):
+                found = []
+            if found:
+                break
     if not found:
         ips = set()
         try:

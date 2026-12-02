@@ -158,7 +158,7 @@ import http.client
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.33.4"
+VERSION = "8.33.5"
 # v8.28.0: optional features this node serves, listed in GET :9100/api/v1/telemetry/node-health "features"
 # so an app can probe one without trial requests. Older nodes have no "features" key (treat as []).
 NODE_FEATURES = []
@@ -3152,6 +3152,7 @@ def _peer_post(host: str, port: int, path: str, obj: dict, timeout: float = 10.0
 # ---- v8.24.0: quiet mesh (pairing, private beacons, stealth :5005). Crypto lives in omni_quiet_mesh.py ----
 PAIRED_LIVE_TTL = 90.0          # a paired device counts as connected this long after its last good contact
 CLIENT_RETRY_S = 30.0           # after a failed handshake, don't try that address again for this long
+PAIR_ACCEPT_BUDGET_S = 28.0     # v8.33.5: no new address after this long in pair_accept (app waits 45 s)
 PAIR_SEEK_S = 15.0              # accept-by-code waits this long to hear a "pairing open" beacon
 PAIR_BODY_MAX = 8 * 1024
 
@@ -3556,16 +3557,25 @@ def pair_offer_create(data) -> tuple:
         ttl = max(qm.OFFER_TTL_MIN, min(qm.OFFER_TTL_MAX, ttl))
     offer = qm.PairOffer(ttl)
     STATE.pair_offer = offer            # one offer at a time: a new one replaces the old
-    addrs = [f"{ip}:{P2P_SYNC_PORT}" for ip in qm.private_addresses(LOCAL_IP)]
-    ts_ip = tailscale_ip()
-    if ts_ip:
-        addrs.append(f"{ts_ip}:{P2P_SYNC_PORT}")
-    if not addrs and LOCAL_IP != "127.0.0.1":
-        addrs.append(f"{LOCAL_IP}:{P2P_SYNC_PORT}")
+    addrs = offer_addresses(get_local_ip(), qm.private_addresses, tailscale_ip(), P2P_SYNC_PORT)
     payload = qm.offer_payload(STATE.node_id, offer.mesh_key, offer.code, addrs, qm.node_name())
     offer.payload, offer.addrs = payload, addrs
     TELEMETRY.inc("pair_offers")
     return pair_offer_view(), 200
+
+def offer_addresses(fresh_ip: str, private_addresses, ts_ip, port: int) -> list:
+    """host:port list for the QR. v8.33.5: the address is read now, not at start (a phone that was on
+    mobile data when the node started, or rejoined Wi-Fi since, put a dead IP in the code), and the
+    default-route address (the Wi-Fi one while Wi-Fi is up) goes first."""
+    ips = []
+    for ip in [fresh_ip] + list(private_addresses(fresh_ip)):
+        if qm.is_private_v4(ip) and ip not in ips:
+            ips.append(ip)
+    if ts_ip and ts_ip not in ips:
+        ips.append(ts_ip)
+    if not ips and fresh_ip and fresh_ip != "127.0.0.1":
+        ips.append(fresh_ip)
+    return [f"{ip}:{port}" for ip in ips]
 
 def pair_offer_view() -> dict:
     o = STATE.pair_offer
@@ -3706,6 +3716,7 @@ def _pair_targets_heard(wait_s: float) -> list:
         time.sleep(0.5)
 
 def pair_accept(data) -> tuple:
+    t0 = time.time()
     if STATE.quiet_mode == "off":
         return {"status": "ERROR", "message": f"Pairing is off on this node ({qm.MODE_ENV}=off)"}, 409
     if not isinstance(data, dict):
@@ -3721,7 +3732,9 @@ def pair_accept(data) -> tuple:
         if data.get("payload"):
             qr = qm.parse_payload(data["payload"])
             mode, code = "qr", qr["code"]
-            targets = targets or qr["addrs"]
+            # v8.33.5: devices heard on this LAN first (their beacon came from a working address), then
+            # the QR's. _pair_exchange still checks the answer is the QR's device.
+            targets = targets or pair_target_order(_pair_targets_heard(0), qr["addrs"])
         else:
             mode, code = "code", qm.normalize_code(data.get("code"))
     except ValueError as e:
@@ -3731,8 +3744,11 @@ def pair_accept(data) -> tuple:
     if not targets:
         return {"status": "ERROR", "message": "No device nearby is showing a pairing code. Check both are on "
                                               "the same Wi-Fi, or type the other device's address."}, 404
-    last = "couldn't reach the other device"
+    last, errs = "couldn't reach the other device", []
+    deadline = t0 + PAIR_ACCEPT_BUDGET_S
     for host, port in targets[:6]:
+        if errs and time.time() >= deadline:
+            break                       # the app gives up at 45 s: answer before it does
         try:
             entry = _pair_exchange(host, port, mode, code, qr)
             return {"status": "OK", "peer": qm.public_view(entry, online=False)}, 200
@@ -3742,7 +3758,31 @@ def pair_accept(data) -> tuple:
             return {"status": "ERROR", "message": "Too many wrong codes. Make a new code on the other device."}, 410
         except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as e:
             last = str(e)[:160]
-    return {"status": "ERROR", "message": f"Couldn't pair: {last}"}, 502
+            errs.append((host, port, e))
+    detail = [f"{h}:{p}: {str(e)[:120]}" for h, p, e in errs]
+    if errs and all(_unreachable(e) for _, _, e in errs):
+        import omni_node_words
+        return {"status": "ERROR", "message": omni_node_words.PAIR_UNREACHABLE, "tried": detail}, 502
+    return {"status": "ERROR", "message": f"Couldn't pair: {last}", "tried": detail}, 502
+
+def pair_target_order(heard: list, qr_addrs: list) -> list:
+    """Heard first, then the QR's, no repeats."""
+    out = []
+    for t in list(heard) + list(qr_addrs):
+        t = (t[0], int(t[1]))
+        if t not in out:
+            out.append(t)
+    return out
+
+_UNREACHABLE_ERRNOS = {113, 101, 110, 10065, 10051, 10060}   # EHOSTUNREACH, ENETUNREACH, ETIMEDOUT (+ Windows)
+
+def _unreachable(e) -> bool:
+    """True when the address never answered at all (no route, no ARP reply, timed out). A refused
+    connection or an HTTP answer means the device is there, so it isn't client isolation."""
+    r = getattr(e, "reason", e)
+    if isinstance(r, (socket.timeout, TimeoutError)):
+        return True
+    return getattr(r, "errno", None) in _UNREACHABLE_ERRNOS
 
 def pair_list() -> dict:
     live = {pk for pk, v in dict(STATE.paired_live).items() if time.time() - v["last_seen"] < PAIRED_LIVE_TTL}

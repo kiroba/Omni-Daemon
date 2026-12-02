@@ -136,6 +136,8 @@ def relay_line(relay: dict | None, network_on: bool, want_on: bool, cap_mb: int)
 
 # ---- Pair a device / quiet mode (daemon v8.24.0; NodePairing.kt on Android) ----
 PAIR_TITLE = "Pair a device"
+PAIR_UNREACHABLE = ("Couldn't reach the other device on this Wi-Fi. Some networks keep devices apart "
+                    "(guest or public Wi-Fi), or a firewall blocks it. Try a home network or a phone hotspot.")
 PAIR_HINT = ("Pair your phone, your PC or a friend's device. Paired nodes find each other quietly: "
              "other people on the same Wi-Fi can't see who you are.")
 PAIR_SHOW = "Show a code"
