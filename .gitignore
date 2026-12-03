@@ -100,3 +100,9 @@ out/
 *.db-journal
 *.sqlite
 *.sqlite3
+
+# IDE inspection exports ("Problems" panel dumps) and Flutter tool-generated plugin maps.
+# Both are machine-specific and regenerate locally.
+Admin/docs/problems_reports/
+.flutter-plugins-dependencies
+.flutter-plugins
