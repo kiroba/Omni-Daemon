@@ -10,6 +10,8 @@ Hard rules (George's desktop camera QR spec, Nov 29 2026):
 - It ends the moment a code is read, the person cancels, SCAN_TIMEOUT_S passes, the app loses focus
   (the caller calls stop()) or the camera stops giving frames (permission revoked, unplugged). The
   device is released before the caller hears the outcome, and there is no retry loop.
+- 0.6.5: a stalled camera can't defeat the timeout or Cancel. The blocking read runs on a reader thread and
+  the worker checks Cancel and the deadline every POLL_S while it waits (see CameraScan._run).
 
 Library: OpenCV (`opencv-python-headless`, Apache-2.0, offline; VideoCapture + the built-in
 QRCodeDetector). It opens the local camera device and decodes in-process; it has no network code path
@@ -18,12 +20,15 @@ that this module uses. Optional: when it is missing, available() is False and th
 import base64
 import importlib.util
 import os
+import queue
 import threading
 import time
 
 import omni_node_core as C
 
 SCAN_TIMEOUT_S = 60
+# 0.6.5: how often the worker looks at Cancel and the deadline while a frame read is outstanding.
+POLL_S = 0.05
 PAIR_PREFIX = "omni://pair?p="
 PREVIEW_MAX_W = 480
 
@@ -121,6 +126,7 @@ class CameraScan:
 
     def _run(self, on_frame, on_done):
         outcome, text, cap = CANCELLED, None, None
+        reader = None
         try:
             if self._stop.is_set():
                 return
@@ -130,6 +136,7 @@ class CameraScan:
                 return
             self.camera_open = True
             decode = self._decode or default_decoder()
+            reader = _FrameReader(cap)
             t0 = self._clock()
             while True:
                 if self._stop.is_set():
@@ -138,7 +145,15 @@ class CameraScan:
                 if self._clock() - t0 > self.timeout_s:
                     outcome = TIMEOUT
                     return
-                ok, frame = cap.read()
+                # 0.6.5: cap.read() can block forever on a stalled camera, so it runs on a reader thread
+                # and this worker waits for it in POLL_S slices, checking Cancel and the deadline between
+                # them. When the scan ends with a read still blocked, the release in finally (this
+                # thread) unblocks it on the usual backends; a late frame is dropped by the reader.
+                got = reader.next_frame(lambda: self._stop.is_set()
+                                        or self._clock() - t0 > self.timeout_s)
+                if got is None:
+                    continue            # Cancel or deadline while waiting: the checks above report it
+                ok, frame = got
                 if not ok or frame is None:
                     outcome = LOST          # revoked or unplugged mid-scan: stop, no retry
                     return
@@ -154,6 +169,8 @@ class CameraScan:
         except Exception:
             outcome = LOST if self.camera_open else NO_CAMERA
         finally:
+            if reader is not None:
+                reader.close()
             if cap is not None:
                 try:
                     cap.release()
@@ -161,3 +178,50 @@ class CameraScan:
                     pass
             self.camera_open = False
             on_done(outcome, text)
+
+
+class _FrameReader:
+    """Reads one frame at a time on its own thread, only when asked (never ahead), so a blocked
+    cap.read() can't hold the scan worker. Frames stay in memory and are dropped after use."""
+
+    def __init__(self, cap):
+        self._cap = cap
+        self._want = threading.Event()
+        self._closed = threading.Event()
+        self._out = queue.Queue(maxsize=1)
+        self._pending = False
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while True:
+            self._want.wait()
+            self._want.clear()
+            if self._closed.is_set():
+                return
+            try:
+                got = self._cap.read()
+            except Exception:
+                got = (False, None)
+            if self._closed.is_set():
+                return                  # the scan ended while this read was blocked: drop the frame
+            self._out.put(got)
+
+    def next_frame(self, should_stop):
+        """(ok, frame) from the camera, or None if should_stop() turned true while waiting."""
+        if not self._pending:
+            self._pending = True
+            self._want.set()
+        while True:
+            try:
+                got = self._out.get(timeout=POLL_S)
+            except queue.Empty:
+                if should_stop():
+                    return None
+                continue
+            self._pending = False
+            return got
+
+    def close(self):
+        self._closed.set()
+        self._want.set()
