@@ -275,6 +275,20 @@ class OfflineActions(unittest.TestCase):
             core.do("remove_peer", {"key": "203.0.113.7"})
             self.assertEqual(core.settings["peers"], [])
 
+    def test_paired_devices_auto_join_the_peer_list(self):
+        with _Home() as home:
+            core = offline_core(DESKTOP, home)
+            core.pairing = {"peers": [{"pubkey": "a" * 64, "name": "Kiro's phone",
+                                      "address": "203.0.113.9:5005", "online": True},
+                                     {"pubkey": "b" * 64, "name": "No address yet",
+                                      "address": "", "online": False}]}
+            core._auto_add_paired_peers()
+            self.assertEqual(core.settings["peers"], ["203.0.113.9"])
+            core._auto_add_paired_peers()          # second pass: no duplicate
+            self.assertEqual(core.settings["peers"], ["203.0.113.9"])
+            core.do("add_peer", {"text": "203.0.113.9"})   # manual add of the same: still one
+            self.assertEqual(core.settings["peers"], ["203.0.113.9"])
+
     def test_network_relay_internet_and_misc(self):
         with _Home() as home:
             core = offline_core(DESKTOP, home, HEALTH)
