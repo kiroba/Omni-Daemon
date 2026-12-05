@@ -5,6 +5,8 @@ Runs without a camera or OpenCV: the camera and the decoder are fakes.
 import ast
 import re
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -27,6 +29,23 @@ class FakeCap:
         if not self.frames:
             return False, None
         return True, self.frames.pop(0)
+
+    def release(self):
+        self.released = True
+
+
+class StalledCap:
+    """0.6.5 regression: a camera that never delivers a frame. read() blocks forever, even after
+    release(), so only a scan that never waits on read() itself can still time out or cancel."""
+    def __init__(self):
+        self.released = False
+        self.reading = threading.Event()
+        self._never = threading.Event()
+
+    def read(self):
+        self.reading.set()
+        self._never.wait()
+        return False, None
 
     def release(self):
         self.released = True
@@ -91,6 +110,29 @@ class Lifecycle(unittest.TestCase):
         scan.start(lambda f: scan.stop(), lambda o, t: out.append((o, t, cap.released)))
         scan.join(5)
         self.assertEqual(out, [(CAM.CANCELLED, None, True)])
+
+    def test_stalled_camera_still_times_out(self):
+        cap = StalledCap()
+        scan = CAM.CameraScan(open_camera=lambda: cap, decode=lambda f: "", timeout_s=0.3)
+        out = []
+        t0 = time.monotonic()
+        scan.start(lambda f: None, lambda o, t: out.append((o, t, cap.released)))
+        scan.join(3)
+        self.assertEqual(out, [(CAM.TIMEOUT, None, True)])
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertFalse(scan.camera_open)
+
+    def test_stalled_camera_still_cancels(self):
+        cap = StalledCap()
+        scan = CAM.CameraScan(open_camera=lambda: cap, decode=lambda f: "", timeout_s=60)
+        out = []
+        scan.start(lambda f: None, lambda o, t: out.append((o, t, cap.released)))
+        self.assertTrue(cap.reading.wait(2), "read() never started")
+        t0 = time.monotonic()
+        scan.stop()                      # Cancel / Escape / close / focus loss mid-blocked-read
+        scan.join(3)
+        self.assertEqual(out, [(CAM.CANCELLED, None, True)])
+        self.assertLess(time.monotonic() - t0, 1.0)
 
     def test_cancel_before_opening_never_opens(self):
         opened = []
