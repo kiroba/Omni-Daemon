@@ -10,7 +10,8 @@ the clipboard and the pairing QR drawing. See Admin/docs/NODE_SHARED_CORE.md.
 
 It starts the daemon (omni_live_daemon_server.py) as a child with OMNI_LOCAL_TOKEN=1, exactly like the
 Android app, so other apps need the token to use :5000/:9100. If a daemon is already running it attaches
-to it instead (then the Network switch can't stop it; the card says so).
+to it instead (then the Network switch can't stop it; the card says so). When packaged as an exe
+(PyInstaller), the daemon exe sitting next to the UI exe is started instead of the .py file.
 
 Only the standard library is required (tkinter). Optional: `pip install pystray pillow` for a tray icon
 with a status colour and Open / Pause / Quit (issue #80); `pip install qrcode` (pure Python) to also draw
@@ -68,6 +69,20 @@ def qr_matrix(text: str):
 
 # --------------------------------------------------------------------------- the daemon process (desktop env)
 
+# The packaged Windows zip ships two exes side by side: the UI and the daemon server.
+# When this file runs frozen (PyInstaller), sys.executable is the UI exe, so the daemon
+# exe is its sibling. Loose-files/dev runs keep spawning the .py with Python.
+DAEMON_EXE_NAME = "omni_live_daemon_server.exe"
+
+
+def _daemon_exe() -> Path | None:
+    """The packaged daemon exe next to the UI exe, or None for loose-files/dev runs."""
+    if not getattr(sys, "frozen", False):
+        return None
+    exe = Path(sys.executable).resolve().parent / DAEMON_EXE_NAME
+    return exe if exe.is_file() else None
+
+
 class DaemonProcess:
     def __init__(self, client: NodeClient):
         self.client = client
@@ -87,6 +102,12 @@ class DaemonProcess:
             self.attached = True
             return
         self.attached = False
+        daemon_exe = _daemon_exe()
+        if getattr(sys, "frozen", False) and daemon_exe is None:
+            # Frozen but the daemon exe isn't beside the UI exe (e.g. someone copied
+            # the UI exe alone): say so plainly instead of spawning a broken command.
+            self.error = W.node_cant_start(f"{DAEMON_EXE_NAME} is missing next to the app")
+            return
         env = dict(os.environ, OMNI_LOCAL_TOKEN="1", PYTHONUTF8="1")
         env.setdefault("OMNI_UPNP", "1" if upnp else "0")
         omni_dir().mkdir(parents=True, exist_ok=True)
@@ -94,8 +115,10 @@ class DaemonProcess:
         kw = {}
         if os.name == "nt":
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = [str(daemon_exe)] if daemon_exe is not None else \
+            [sys.executable, str(HERE / "omni_live_daemon_server.py")]
         try:
-            self.proc = subprocess.Popen([sys.executable, str(HERE / "omni_live_daemon_server.py")],
+            self.proc = subprocess.Popen(cmd,
                                          cwd=str(omni_dir()), env=env, stdout=log, stderr=subprocess.STDOUT,
                                          stdin=subprocess.DEVNULL, **kw)
         except OSError as e:
@@ -128,6 +151,9 @@ class DaemonProcess:
 # --------------------------------------------------------------------------- start when I sign in (desktop env)
 
 def login_command() -> list:
+    if getattr(sys, "frozen", False):
+        # The packaged UI exe takes --background itself; there is no .py to run.
+        return [str(Path(sys.executable).resolve()), "--background"]
     exe = Path(sys.executable)
     if os.name == "nt" and exe.name.lower() == "python.exe" and (exe.parent / "pythonw.exe").exists():
         exe = exe.parent / "pythonw.exe"   # no console window at sign-in
