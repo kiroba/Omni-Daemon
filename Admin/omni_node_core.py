@@ -701,7 +701,15 @@ class NodeCore:
             elif upd.get("error"):
                 u_text, u_color = W.update_failed(upd["error"]), W.AMBER
             elif upd.get("checked") and upd.get("newer"):
-                u_text, u_color = W.update_available(upd.get("latest", "")), W.TEAL
+                # The cached verdict predates any update installed since the check ran
+                # (checks run at most daily): re-check it against the version actually
+                # installed now, so an up-to-date node stops nagging.
+                latest_v = parse_version(upd.get("latest", ""))
+                cur_v = parse_version(nv)
+                if latest_v and cur_v and latest_v <= cur_v:
+                    u_text, u_color = W.update_newest(nv), W.TEXT_3
+                else:
+                    u_text, u_color = W.update_available(upd.get("latest", "")), W.TEAL
             elif upd.get("checked"):
                 u_text, u_color = W.update_newest(nv), W.TEXT_3
             else:
