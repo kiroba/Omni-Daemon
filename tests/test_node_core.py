@@ -289,6 +289,20 @@ class OfflineActions(unittest.TestCase):
             core.do("add_peer", {"text": "203.0.113.9"})   # manual add of the same: still one
             self.assertEqual(core.settings["peers"], ["203.0.113.9"])
 
+    def test_update_banner_trusts_the_installed_version_not_a_stale_check(self):
+        with _Home() as home:
+            core = offline_core(DESKTOP, home)
+            # A check run when 0.6.1 was installed said 0.6.4 was newer; the verdict
+            # stays cached for a day, so it must not nag once 0.6.4 is installed.
+            core.settings.set(update={"latest": "0.6.4", "tag": "v0.6.4-prealpha", "url": "u",
+                                     "newer": True, "checked": int(time.time()) - 10})
+            with mock.patch.dict(os.environ, {"OMNI_NODE_VERSION": "0.6.4"}):
+                self.assertEqual(core.ui_state()["update"]["line"],
+                                 "You have the newest Omni Node (0.6.4)")
+            with mock.patch.dict(os.environ, {"OMNI_NODE_VERSION": "0.6.1"}):
+                self.assertEqual(core.ui_state()["update"]["line"],
+                                 "Omni Node 0.6.4 is available")
+
     def test_network_relay_internet_and_misc(self):
         with _Home() as home:
             core = offline_core(DESKTOP, home, HEALTH)
