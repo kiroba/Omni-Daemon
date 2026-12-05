@@ -519,6 +519,7 @@ class NodeCore:
             self.enc = enc
             if self.offer is not None or offer is None:
                 self.offer = offer
+        self._auto_add_paired_peers()
         if ended:
             self.toast(W.PAIR_DONE if ended == "paired" else (W.PAIR_LOCKED if ended == "locked" else W.PAIR_ENDED))
         if not self._owner:
@@ -700,7 +701,15 @@ class NodeCore:
             elif upd.get("error"):
                 u_text, u_color = W.update_failed(upd["error"]), W.AMBER
             elif upd.get("checked") and upd.get("newer"):
-                u_text, u_color = W.update_available(upd.get("latest", "")), W.TEAL
+                # The cached verdict predates any update installed since the check ran
+                # (checks run at most daily): re-check it against the version actually
+                # installed now, so an up-to-date node stops nagging.
+                latest_v = parse_version(upd.get("latest", ""))
+                cur_v = parse_version(nv)
+                if latest_v and cur_v and latest_v <= cur_v:
+                    u_text, u_color = W.update_newest(nv), W.TEXT_3
+                else:
+                    u_text, u_color = W.update_available(upd.get("latest", "")), W.TEAL
             elif upd.get("checked"):
                 u_text, u_color = W.update_newest(nv), W.TEXT_3
             else:
@@ -834,6 +843,24 @@ class NodeCore:
     def _do_copy_address(self, a):
         addr = ((self.health or {}).get("wan") or {}).get("public_addr") or ""
         return {"ok": bool(addr), "copy": addr, "toast": W.ADDRESS_COPIED if addr else ""}
+
+    def _auto_add_paired_peers(self):
+        """A paired device is a peer: persist it to the peer list so nobody has to
+        add it by hand. Runs after every pairing refresh and right after a code is
+        accepted, so it covers both directions — a phone claiming this node's code
+        and this node entering another device's code. Idempotent: already-listed
+        addresses are left alone, and a device with no known address yet is skipped
+        until the daemon learns where it is."""
+        have = [parse_peer(k) for k in self.settings["peers"]]
+        add = []
+        for x in (self.pairing or {}).get("peers") or []:
+            hp = parse_peer(str(x.get("address") or ""))
+            if hp and hp not in have and hp not in add:
+                add.append(hp)
+        if add:
+            peers = list(self.settings["peers"])
+            self.settings.set(peers=peers + [peer_key(*hp) for hp in add])
+            self.last_peer_post = 0.0
 
     def _do_add_peer(self, a):
         hp = parse_peer(str(a.get("text", "")))
@@ -980,6 +1007,7 @@ class NodeCore:
             code, body = self.client.pair_list()
             if code == 200:
                 self.pairing = body
+                self._auto_add_paired_peers()
         except (OSError, ValueError):
             pass
 
