@@ -67,6 +67,45 @@ Content addressing: the event id is the sha256 of the canonical signed event, so
 every entry has a stable hash, and `parent` links make the history tamper-evident. `world_root` is the
 sha256 of the canonical JSON `[[id, version, event_id], ...]` over all heads, sorted by id.
 
+## Seeding the world from lore
+
+The library starts empty. The canon lore lives in one place only --
+`~/workspace/omniverse-lore/omnimind-lore.md` (never committed to the repo,
+never filed in Drive) -- and `Admin/omni_omnimind_seed.py` turns it into
+`omnimind_world_entry` v1 payloads: kind place / npc / lore per the tables in
+the script, slug ids, titles from the lore's own headings, summaries from the
+lore's own first lines (cut cleanly at 500 chars), bodies verbatim (cut at
+4000 only at a paragraph boundary, and left out entirely if that would lose
+more than half the section), refs to the entries the section names, place
+region (coords only where the lore rules an exact coordinate -- today only
+the Plaza centre `[0, 0]`), lore `canon: true`, and npc `home` only where the
+lore says the NPC lives somewhere. No new lore: if the lore file is silent,
+the entry is silent. The open "places still to be given a history" list is
+never seeded as canon. Every payload is validated with
+`validate_world_entry` before it is stored, and every payload carries
+`source: {generator: "omnimind-lore-seed", model: "omnimind-lore.md"}`.
+
+Seeding is a local import, not a publish flow: run it on the node, from the
+node's data directory, with the same HOME the daemon runs under:
+
+    python3 Admin/omni_omnimind_seed.py ~/workspace/omniverse-lore/omnimind-lore.md
+    python3 Admin/omni_omnimind_seed.py --dry-run <lore file>   # build + validate, store nothing
+
+It stores each payload with the node key through the daemon's own store path
+(the same one the worker uses to publish proposals), so the events are
+owner-signed and count on replay. It refuses to run when this node's key is
+not an owner. No signature check is bypassed, the publishers rule is
+unchanged, and autopublish stays off.
+
+Re-seeding after the lore file changes: the script compares each entry's text
+with the current head. Unchanged entries are skipped. An entry whose lore text
+changed is stored as a new version -- version = head + 1, parent = the head
+event id -- so the history stays hash-linked and `world_root` moves to the
+new heads. A re-run with no changes stores nothing. (A new place or npc in
+the lore file needs a row in the script's `PLACES` / `NPCS` tables, or it
+seeds as lore; the run output lists every entry with its kind, so a wrong
+kind is visible.)
+
 ## Generators (full nodes)
 
 1. **Template / remix (built in, always on, no ML, deterministic).** Seeded by the request's event id

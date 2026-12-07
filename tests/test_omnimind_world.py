@@ -4,6 +4,9 @@ Covers schema validation, replay determinism, the Zodiac NPC generator, the safe
 aggregation, the LLM backend against a local fake OpenAI-compatible server, the request -> proposal ->
 approve / reject flow, autopublish off and on, the Human Feed Policy, forged events being refused, and
 two daemons (a mini "phone" node and a full "desktop" node) syncing a request and its fulfilment.
+Also the lore seed importer (Admin/omni_omnimind_seed.py): parsing the lore file into validated
+v1 payloads, re-seed versioning, the three read-path checks against a seeded in-memory state, and
+seeding a live node through the importer's own store path.
 
 Run: python3 -m unittest tests.test_omnimind_world
 """
@@ -13,6 +16,7 @@ import json
 import random
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,6 +30,7 @@ from daemon_harness import ADMIN, Daemon, Key, daemon_module, now_ms  # noqa: E4
 from daemon_version import DAEMON_VERSION  # noqa: E402
 
 import omni_omnimind as om  # noqa: E402  (daemon_harness put Admin/ on sys.path)
+import omni_omnimind_seed as seed  # noqa: E402
 
 ZERO = "0x" + "0" * 64
 NODE = "f" * 64
@@ -399,6 +404,227 @@ class Unit(unittest.TestCase):
         self.assertTrue(d.feed_blocked({"post": {"npc": {"feed_injectable": False}}}))
         self.assertTrue(d.feed_blocked({"content": json.dumps({"feed_injectable": False})}))
         self.assertFalse(d.feed_blocked({"content": "hello", "feed_injectable": True}))
+
+
+# --- Seed importer (Admin/omni_omnimind_seed.py) -------------------------------------------------------
+# Synthetic fixture, not canon lore: a few made-up sections that use the real
+# entry ids, so the seed tables (kinds, ids, refs, regions, homes) apply.
+SEED_FIXTURE = """# Test Lore — synthetic fixture, not canon lore
+
+Status: a made-up lore file for the seed importer tests.
+
+## The Plaza — what it is, and how it became (CANON, Dec 5, 2026)
+The Plaza is the screen. Halos walk here as themselves, in third person.
+
+A second line about the Plaza and its seed desk at the centre.
+
+## The Cube — what it is, and how it became (CANON, Dec 5, 2026)
+The Cube is the Plaza's nightmare. The Trap Master lives there, and the Usher waits behind its doors.
+
+## The Frontier — what it is, and how it became (CANON, Dec 6, 2026)
+The Frontier is the edge of the Plaza. Past the gardens, the tended ground ends and the wild begins.
+
+## The Trap Master — who he is, and how he became (CANON, Dec 5, 2026)
+The Trap Master is the Cube's keeper. He learned every trap the Cube grows.
+
+## The First Roam — the opening of the Omniverse story (CANON, Dec 6, 2026)
+Before the Plaza had a name, it had a seed. The first Halo walked out and did not come back the same day.
+
+## Places still to be given a history (open)
+Every other app.
+"""
+
+
+class _SeedCtx:
+    """Minimal ctx for the read-path views, backed by an in-memory event list."""
+
+    def __init__(self, events, node_id=NODE, owners=(OWNER,)):
+        self._events = list(events)
+        self.node_id = node_id
+        self.owners = frozenset(owners)
+        self.role = "mini"
+        self.cas_dir = None
+        self.flag_hide = 3
+
+    def events(self):
+        return list(self._events)
+
+
+class SeedImporter(unittest.TestCase):
+    def test_parse_skips_preamble_and_open_list(self):
+        sections = seed.parse_lore_sections(SEED_FIXTURE)
+        headings = [h for h, _ in sections]
+        self.assertEqual(headings, ["The Plaza — what it is, and how it became (CANON, Dec 5, 2026)",
+                                    "The Cube — what it is, and how it became (CANON, Dec 5, 2026)",
+                                    "The Frontier — what it is, and how it became (CANON, Dec 6, 2026)",
+                                    "The Trap Master — who he is, and how he became (CANON, Dec 5, 2026)",
+                                    "The First Roam — the opening of the Omniverse story (CANON, Dec 6, 2026)",
+                                    "Places still to be given a history (open)"])
+        self.assertEqual(sections[0][1], ["The Plaza is the screen. Halos walk here as themselves, in third person.",
+                                           "A second line about the Plaza and its seed desk at the centre."])
+
+    def test_build_payloads_validate(self):
+        payloads, skipped = seed.build_payloads(SEED_FIXTURE)
+        self.assertEqual(skipped, [], skipped)          # the open list is not an entry, not a skip
+        self.assertEqual({p["id"] for p in payloads},
+                         {"plaza", "cube", "frontier", "trap-master", "first-roam"})
+        by_id = {p["id"]: p for p in payloads}
+        self.assertEqual({p["kind"] for p in payloads}, {"place", "npc", "lore"})
+        self.assertEqual(by_id["plaza"]["kind"], "place")
+        self.assertEqual(by_id["trap-master"]["kind"], "npc")
+        self.assertEqual(by_id["first-roam"]["kind"], "lore")
+        for p in payloads:
+            om.validate_world_entry(p)                   # every seeded payload must validate
+            self.assertEqual((p["schema"], p["version"], p["parent"], p["feed_injectable"]),
+                             (1, 1, None, False))
+            self.assertEqual(p["source"], {"generator": "omnimind-lore-seed", "model": "omnimind-lore.md"})
+            self.assertLessEqual(len(p["title"]), 80)
+            self.assertLessEqual(len(p["summary"]), 500)
+            self.assertLessEqual(len(p["body"]), 4000)
+            self.assertEqual(om.safety_pass(om.WORLD, p)["hits"], [])
+            for r in p.get("refs", []):
+                self.assertIn(r, set(seed.REFS))        # refs name known entries
+        self.assertEqual(by_id["plaza"]["title"], "The Plaza")
+        self.assertEqual(by_id["plaza"]["attrs"], {"region": "plaza", "coords": [0, 0]})
+        self.assertEqual(by_id["frontier"]["attrs"], {"region": "frontier"})
+        self.assertNotIn("coords", by_id["frontier"]["attrs"])   # rings are not coordinates; never guessed
+        self.assertEqual(by_id["trap-master"]["attrs"], {"home": "cube"})
+        self.assertEqual(by_id["first-roam"]["attrs"], {"canon": True})
+        self.assertNotIn("era", by_id["first-roam"]["attrs"])    # the lore names no era
+        self.assertIn("The Plaza is the screen.", by_id["plaza"]["summary"])   # the lore's own first lines
+        self.assertIn("seed desk at the centre", by_id["plaza"]["summary"])
+        self.assertIn("A second line about the Plaza", by_id["plaza"]["body"])  # body is the section verbatim
+
+    def test_summary_cuts_cleanly(self):
+        long_first = "First sentence here. " + "word " * 130 + "Last sentence here."
+        s = seed.build_summary([long_first.strip(), "Second paragraph."])
+        self.assertLessEqual(len(s), 500)
+        self.assertTrue(s.endswith("."))
+        self.assertNotIn("word word", s[-30:])           # cut at a sentence boundary, not mid-word-run
+        self.assertEqual(seed.build_summary(["Short."]), "Short.")
+
+    def test_overlong_section_left_out_not_forced(self):
+        one_para = "x" * 5000
+        p, why = seed.build_payload("The Cube — what it is, and how it became (CANON, Dec 5, 2026)", [one_para])
+        self.assertIsNone(p)
+        self.assertIn("lose more than half", why)
+        # Whole paragraphs kept up to the limit, when that keeps most of the section.
+        paras = ["A. " * 1000, "B. " * 500]
+        p, note = seed.build_payload("The Cube — what it is, and how it became (CANON, Dec 5, 2026)", paras)
+        self.assertIsNotNone(p)
+        self.assertLessEqual(len(p["body"]), 4000)
+        self.assertIn("cut from", note)
+        om.validate_world_entry(p)
+
+    def _seed_events(self, payloads, t0=1_800_000_000_000):
+        return [ev(om.WORLD, OWNER, t0 + i, p, eid="0x%064x" % (6000 + i)) for i, p in enumerate(payloads)]
+
+    def test_seeded_state_read_paths(self):
+        """The three read-path checks, against a seeded in-memory state."""
+        payloads, _ = seed.build_payloads(SEED_FIXTURE)
+        evs = self._seed_events(payloads)
+        ctx = _SeedCtx(evs)
+        st = om.replay(evs, NODE, {OWNER})
+        root1, n1 = om.world_root(st)
+        self.assertEqual(n1, 5)
+        rng = random.Random(3)
+        for _ in range(10):
+            shuffled = list(evs)
+            rng.shuffle(shuffled)
+            self.assertEqual(om.world_root(om.replay(shuffled, NODE, {OWNER})), (root1, n1))
+        # 1. kind=place lists Plaza, Cube, Frontier (and the rest).
+        resp, code = om.get_world(ctx, "kind=place")
+        self.assertEqual(code, 200, resp)
+        self.assertEqual({e["id"] for e in resp["entries"]}, {"plaza", "cube", "frontier"})
+        self.assertEqual(resp["world_root"], root1)
+        # 2. /world/plaza returns the full canon Plaza entry.
+        resp, code = om.get_world_item(ctx, "plaza", "")
+        self.assertEqual(code, 200, resp)
+        entry = resp["entry"]
+        self.assertEqual(entry["id"], "plaza")
+        self.assertEqual(entry["entry"]["attrs"], {"region": "plaza", "coords": [0, 0]})
+        self.assertIn("The Plaza is the screen.", entry["entry"]["body"])
+        self.assertEqual(entry["history"][0]["version"], 1)
+        # 3. ?q=cube returns the Cube.
+        resp, code = om.get_world(ctx, "q=cube")
+        self.assertEqual(code, 200, resp)
+        self.assertEqual(resp["entries"][0]["id"], "cube")
+
+    def test_reseed_versions_changed_entries(self):
+        payloads, _ = seed.build_payloads(SEED_FIXTURE)
+        evs = self._seed_events(payloads)
+        st = om.replay(evs, NODE, {OWNER})
+        root1, _ = om.world_root(st)
+        changed = SEED_FIXTURE.replace("The Plaza is the screen.",
+                                       "The Plaza is the screen, rebuilt after the storm.")
+        payloads2, _ = seed.build_payloads(changed)
+        to_store, skipped = seed.plan_seed(payloads2, st)
+        self.assertEqual([p["id"] for p in to_store], ["plaza"])   # only the changed entry
+        self.assertEqual({s[0] for s in skipped}, {"cube", "frontier", "trap-master", "first-roam"})
+        v2 = to_store[0]
+        self.assertEqual((v2["version"], v2["parent"]), (2, evs[0]["event_id"]))
+        evs2 = evs + [ev(om.WORLD, OWNER, 1_800_000_000_100, v2, eid="0x%064x" % 7000)]
+        st2 = om.replay(evs2, NODE, {OWNER})
+        self.assertEqual(st2["entries"]["plaza"]["version"], 2)
+        self.assertEqual([r["version"] for r in st2["history"]["plaza"]], [1, 2])
+        self.assertEqual(st2["history"]["plaza"][1]["parent"], st2["history"]["plaza"][0]["event_id"])
+        self.assertNotEqual(om.world_root(st2)[0], root1)
+        # Re-planning the same text again stores nothing: identical text is unchanged.
+        to_store2, _ = seed.plan_seed(payloads2, st2)
+        self.assertEqual(to_store2, [])
+
+
+class LiveSeedImport(unittest.TestCase):
+    """The seed script end to end on a real node: it stores the fixture lore
+    with the node key, the read paths serve it, a second run stores nothing,
+    and world_root is stable across a restart."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="omni_seed_live_"))
+        cls.d = Daemon(cls.tmp, "omseed", env={"OMNI_USER_RATE_MAX": "500", "OMNI_OMNIMIND_ROLE": "full",
+                                                "OMNI_OMNIMIND_POLL_S": "3600",
+                                                "OMNI_OMNIMIND_STARTUP_DELAY": "3600",
+                                                "OMNI_OMNIMIND_CAS_DIR": str(cls.tmp / "cas")}).start()
+        cls.lore = cls.tmp / "lore.md"
+        cls.lore.write_text(SEED_FIXTURE, encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.d.stop()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_seed(self):
+        return subprocess.run([sys.executable, str(ADMIN / "omni_omnimind_seed.py"), str(self.lore)],
+                              cwd=self.d.cwd, env=self.d.env, capture_output=True, text=True, timeout=120)
+
+    def test_seed_live_node_and_read_paths(self):
+        r = self.run_seed()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("seeded 5 entries", r.stdout, r.stdout)
+        self.assertIn("world entries now: 5", r.stdout, r.stdout)
+        code, w = self.d.get("/api/omnimind/world", {"kind": "place", "limit": "200"})
+        self.assertEqual(code, 200, w)
+        self.assertEqual({e["id"] for e in w["entries"]}, {"plaza", "cube", "frontier"})
+        root_before = w["world_root"]
+        code, w = self.d.get("/api/omnimind/world/plaza")
+        self.assertEqual(code, 200, w)
+        self.assertEqual(w["entry"]["id"], "plaza")
+        self.assertEqual(w["entry"]["entry"]["attrs"], {"region": "plaza", "coords": [0, 0]})
+        self.assertIn("The Plaza is the screen.", w["entry"]["entry"]["body"])
+        code, w = self.d.get("/api/omnimind/world", {"q": "cube"})
+        self.assertEqual(code, 200, w)
+        self.assertEqual(w["entries"][0]["id"], "cube")
+        # A second run stores nothing: every entry is unchanged.
+        r2 = self.run_seed()
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("seeded 0 entries", r2.stdout, r2.stdout)
+        # world_root is stable across a restart (same events, same root).
+        self.d.restart()
+        code, w = self.d.get("/api/omnimind/world", {"limit": "200"})
+        self.assertEqual(code, 200, w)
+        self.assertEqual(w["world_root"], root_before)
+        self.assertEqual(w["entries_total"], 5)
 
 
 # --- Live daemon tests ---------------------------------------------------------------------------------
