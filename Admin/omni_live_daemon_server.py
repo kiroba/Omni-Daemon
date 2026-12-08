@@ -4594,10 +4594,14 @@ class TelemetryHandler(BaseHTTPRequestHandler):
         return
 
     def do_OPTIONS(self):
+        # Private Network Access: a hosted https page fetching this loopback daemon only gets
+        # past Chrome's preflight if the answer carries Allow-Private-Network, and only headers
+        # listed here may be sent — the local token included.
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Omni-Local-Token")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
         self.end_headers()
 
     def do_GET(self):
@@ -6527,10 +6531,14 @@ class ContinuityIPCHandler(BaseHTTPRequestHandler):
         return
 
     def do_OPTIONS(self):
+        # Private Network Access: a hosted https page fetching this loopback daemon only gets
+        # past Chrome's preflight if the answer carries Allow-Private-Network, and only headers
+        # listed here may be sent — the local token included.
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Omni-Local-Token")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
         self.end_headers()
 
     def _send_json(self, status_code: int, obj: dict):
@@ -6538,6 +6546,9 @@ class ContinuityIPCHandler(BaseHTTPRequestHandler):
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1")
+        # Private Network Access: a simple (non-preflighted) read of this loopback daemon is
+        # only usable by a hosted https page when the answer carries this header too.
+        self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
