@@ -216,6 +216,48 @@ class RemoteHubTests(unittest.TestCase):
         self.assertEqual(code, 401, resp)
         self.assertIn("signature", resp["message"].lower())
 
+    # --- Watchtower preflight (Private Network Access) ---
+    def _raw(self, port, path, method="GET"):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+        try:
+            with _OPENER.open(req, timeout=5) as r:
+                return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
+    def test_ipc_options_allows_private_network_and_token_header(self):
+        code, headers, _ = self._raw(self.ipc, "/", method="OPTIONS")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers.get("Access-Control-Allow-Private-Network"), "true")
+        self.assertIn("X-Omni-Local-Token", headers.get("Access-Control-Allow-Headers", ""))
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), "*")
+
+    def test_telemetry_options_allows_private_network_and_token_header(self):
+        code, headers, _ = self._raw(self.tel, "/", method="OPTIONS")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers.get("Access-Control-Allow-Private-Network"), "true")
+        self.assertIn("X-Omni-Local-Token", headers.get("Access-Control-Allow-Headers", ""))
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), "*")
+
+    def test_ipc_json_response_carries_private_network_header(self):
+        # :5000 JSON answers (via _send_json) carry the PNA header too, so a simple
+        # non-preflighted read is usable by a hosted page. The origin stays loopback
+        # until the hosted page's origin is supplied — see the report's open question.
+        code, headers, raw = self._raw(self.ipc, "/api/sync/peers")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw).get("status"), "OK")
+        self.assertEqual(headers.get("Access-Control-Allow-Private-Network"), "true")
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), "http://127.0.0.1")
+
+    def test_telemetry_node_health_unchanged(self):
+        # :9100 stays as it is: node-health keeps its wide-open origin and gains no
+        # Private Network Access header on the actual response.
+        code, headers, raw = self._raw(self.tel, "/api/v1/telemetry/node-health")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw).get("status"), "ONLINE")
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), "*")
+        self.assertIsNone(headers.get("Access-Control-Allow-Private-Network"))
+
 
 if __name__ == "__main__":
     unittest.main()
