@@ -78,14 +78,64 @@ on air). Node-health lists `ble_discovery` and `ble_rpa` in `features`.
 - Nothing about proximity is written to disk, per the no-logs posture; tokens
   and keys are never logged.
 - **Introductions follow resolution:** the phone opens a GATT introduction only
-  with a device whose token resolved to a paired peer. Known gap: the GATT
-  server still serves the signed introduction (full key) to any device that
-  connects; encrypting it to the pairing key is a follow-up.
+  with a device whose token resolved to a paired peer, and (v8.36.0) the GATT
+  server hands nothing identifying to anyone before a mutual pairing proof —
+  see the handshake below.
+
+## The introduction handshake (v8.36.0, feature `ble_intro_v3`)
+
+Until v8.35.0 the GATT characteristic (0xFFA1 / 0xFFA2) served the signed
+introduction — full node key — to any device that connected. Now the radio
+layer only carries bytes; every step runs in the daemon through loopback
+`POST :5000/api/ble/intro` (local token), and no key or stable id moves
+before both sides have proved the pairing:
+
+| msg | direction | content |
+|---|---|---|
+| M1 | client → server (write) | `V 01` + 16-byte client nonce |
+| M2 | server → client (read) | `V 02` + 16-byte server nonce |
+| M3 | client → server (write) | `V 03` + HMAC(Ki, "client" ‖ V ‖ nc ‖ ns) |
+| M4 | server → client (read) | `V 04` + HMAC(Ki, "server" ‖ V ‖ nc ‖ ns) + AES-GCM(server introduction) |
+| M5 | client → server (write) | `V 05` + AES-GCM(client introduction) |
+
+- `Ki = HKDF-SHA256(pairing mesh key, info "OMNI_BLE_INTRO_V1")`; session key
+  `HKDF(Ki, salt nc ‖ ns, info "OMNI_BLE_INTRO_V1/session")`, AES-GCM with a
+  direction byte as nonce (`cryptography`, already pinned).
+- The client proves first (it knows which pairing from the resolved 0xFFA0
+  token); the server tries each pairing's Ki, so a stranger gets only a random
+  nonce, its session is dropped and the radio layer disconnects it.
+- The introduction inside is the same signed `omni.p2p.hello.v1` record as
+  before and goes through the `/api/ble/met` checks; it must be the identity
+  of the pairing the proof named.
+- Nonces are single-use (a replayed M1, or a recorded M3 in a new session, is
+  refused), sessions expire after 30 s (max 8), and new server sessions are
+  rate-limited (burst 6, then one per 10 s). The radio layer also limits
+  attempts per connecting device, in memory only.
+- `V` is `INTRO_VERSION` (0x03). Any other version — including a Node 0.6.6
+  shell that still expects a plain readable blob — fails closed, and
+  `GET /api/ble/introduction` is gone (404), so an old shell has nothing to
+  serve.
+
+Body shapes: client start `{"role":"client","token":"<resolved frame>",
+"endpoints":[...]}`, client step `{"role":"client","sid","msg"}`, server step
+`{"role":"server","sid"?,"msg","endpoints"?}`; answer `{sid, msg, done, close,
+met}`. Nothing in the handshake is logged.
+
+## Wi-Fi Aware publish (v8.36.0, feature `aware_rpa`)
+
+The Aware publish used to carry `{"h": node key}`. Its service-specific info
+now carries the same kind of rotating resolvable frame, keyed by a separate
+label (`HKDF(mesh key, "OMNI_AWARE_RPA_V1")`) so it can't be linked to the
+BLE token: `GET :5000/api/radio/aware-token` (off with no pairing — then the
+phone doesn't publish), `POST /api/radio/aware-resolve {"seen": [...]}` (which
+tokens are paired peers, nothing more), and `POST /api/sync/peers` takes
+`{"rpa": token}` for `wifi_aware` and resolves it in the daemon (403 for a
+stranger).
 
 ## Introductions: the BLE-met record (v8.33.0)
 
-A completed GATT exchange is more than a sighting. The peer hands over an
-**introduction**: its full public key, mesh, display name, current endpoints,
+A completed GATT handshake is more than a sighting. The peer hands over an
+**introduction** (sealed, since v8.36.0): its full public key, mesh, display name, current endpoints,
 and a signature over the `omni.p2p.hello.v1` bytes (`hello_bytes(node_id,
 mesh_id, ts)` — no new crypto format). The radio layer hands it to
 `POST :5000/api/ble/met` (loopback + local token). The daemon verifies the
@@ -118,6 +168,13 @@ period fail after the grace window; registry expiry and bounds; plus a
 live-daemon pass with a seeded pairing: `/api/ble/advert` → resolve →
 `/api/ble/nearby` → node-health, `active_peers` staying 0.
 
+`tests/test_ble_intro.py` — the handshake: no key bytes in any pre-auth
+message or Aware token, a stranger (either role) gets nothing and is closed, a
+paired peer completes the exchange (also against the live daemon), replayed
+nonces / proofs are refused, other versions fail closed, rate limit + expiry,
+`/api/ble/introduction` is gone, Aware token resolve + `/api/sync/peers`
+`rpa`.
+
 `tests/test_ble_met.py` — the met store (persistence, dial window, bounds)
 plus a live-daemon pass: a verified introduction registers a peer and
 persists; a bad signature, a wrong mesh and a stale hello do not.
@@ -128,5 +185,5 @@ persists; a bad signature, a wrong mesh and a stale hello do not.
   stays empty. BLE is a phone/edge transport. (The met endpoint exists there
   too, but nothing reports to it without a radio layer.)
 - NodeRadio reports sightings to `/api/ble/nearby` since Omni-Node-Daemon
-  PR #14. The GATT introduction exchange itself (connectable advertising +
-  reading the peer's introduction blob) is the remaining app-side piece.
+  PR #14; the GATT handshake (writes + reads on 0xFFA2 relayed to
+  `/api/ble/intro`) since Node 0.6.7.

@@ -92,6 +92,10 @@ the handshake.
 (counts only). node-health lists `"ble_encounters"` in `features`.
 
 **Limits (honest):**
+- Since v8.36.0 neither radio hands out a key: the GATT introduction runs only after a mutual pairing proof
+  (BLE_DISCOVERY.md, "The introduction handshake") and the Wi-Fi Aware publish carries a rotating resolvable
+  token instead of the node key. Encounters (strangers by design) still reach each other only through the
+  0xFFA3 id and an IP path, never through those two.
 - Bluetooth only *finds* the peer. If no transport reaches it (no Wi-Fi Aware data path, no common network,
   no earlier BLE introduction endpoints), the sighting stays pending until it expires; nothing is exchanged.
 - A wrong candidate sees our card-key hello (a signed proof, no name), same as any same-mesh peer on the LAN.

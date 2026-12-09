@@ -31,8 +31,10 @@ The registry is in-memory and bounded (MAX_NEARBY), pruned on read past
 NEARBY_TTL_S - consistent with the daemon's no-logs posture: nothing about
 proximity is ever written to disk.
 
-Introductions (v8.33.0): a sighting stays a hint, but a completed GATT
-exchange is more than a sighting - the peer hands over its full public key,
+Introductions (v8.33.0; handshake v8.36.0, see BleIntro): a sighting stays a
+hint, but a completed GATT handshake - mutual pairing proof first, then the
+introductions sealed under a session key - is more than a sighting: the peer
+hands over its full public key,
 its mesh and name, its current endpoints, and a signed hello (the
 omni.p2p.hello.v1 bytes). The daemon verifies that signature
 (omni_live_daemon_server.ble_met_report) and only then records the meeting
@@ -97,8 +99,17 @@ RPA_HKDF_INFO = b"OMNI_BLE_RPA_V1"
 OMNI_BLE_SERVICE_UUID_STR = "0000FFA0-0000-1000-8000-00805F9B34FB"
 
 
-def rpa_key(mesh_key: bytes) -> bytes:
-    """HKDF-SHA256 (RFC 5869, empty salt, one block) of a pairing's mesh key, domain-separated."""
+def hkdf32(ikm: bytes, info: bytes, salt: bytes = b"") -> bytes:
+    """HKDF-SHA256 (RFC 5869), one 32-byte block."""
+    prk = hmac.new(salt or b"\x00" * 32, bytes(ikm), hashlib.sha256).digest()
+    return hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
+
+
+def rpa_key(mesh_key: bytes, info: bytes = None) -> bytes:
+    """HKDF-SHA256 (RFC 5869, empty salt, one block) of a pairing's mesh key, domain-separated.
+    `info` defaults to the BLE label; Wi-Fi Aware uses AWARE_HKDF_INFO so the two tokens never match."""
+    if info is not None and info != RPA_HKDF_INFO:
+        return hkdf32(mesh_key, info)
     prk = hmac.new(b"\x00" * 32, bytes(mesh_key), hashlib.sha256).digest()
     return hmac.new(prk, RPA_HKDF_INFO + b"\x01", hashlib.sha256).digest()
 
@@ -200,6 +211,243 @@ class RpaAdvert:
                 self._switch_at = (period + 1) * RPA_PERIOD_S + jitter
                 self.rotations += 1
             return {"frame": self._frame, "expires_in_s": round(max(0.0, self._switch_at - now), 1)}
+
+
+# ---- Wi-Fi Aware token (daemon v8.36.0) ------------------------------------------------------
+# The Aware publish used to carry {"h": node key}. Its service-specific info now carries the same kind of
+# rotating resolvable frame as 0xFFA0, keyed by a separate HKDF label so a BLE token and an Aware token of
+# the same node are unlinkable. Known peers resolve it; to anyone else it is random bytes.
+AWARE_HKDF_INFO = b"OMNI_AWARE_RPA_V1"
+
+
+def aware_key(mesh_key: bytes) -> bytes:
+    return rpa_key(mesh_key, AWARE_HKDF_INFO)
+
+
+# ---- GATT introduction handshake (daemon v8.36.0) --------------------------------------------
+# Until v8.35.0 the GATT characteristic handed a plain signed introduction (full node key) to any device
+# that connected. Now nothing identifying moves before both sides prove the pairing:
+#   M1 client->server  V | 01 | nc (16)                       fresh client nonce
+#   M2 server->client  V | 02 | ns (16)                       fresh server nonce
+#   M3 client->server  V | 03 | HMAC(Ki, "client" | V | nc | ns)          client proves first
+#   M4 server->client  V | 04 | HMAC(Ki, "server" | V | nc | ns) | AEAD_s(server introduction)
+#   M5 client->server  V | 05 | AEAD_c(client introduction)
+# Ki = HKDF(pairing mesh key, "OMNI_BLE_INTRO_V1"); the session key = HKDF(Ki, salt nc|ns, label|"session"),
+# AES-GCM with a direction byte as nonce (the key is unique per session). The server tries each pairing's Ki
+# against M3, so it learns WHICH pairing only from a valid proof; a stranger gets ns (random) and is closed.
+# Seen nonces are refused (replay), sessions expire, and new server sessions are rate-limited. V is
+# INTRO_VERSION; anything else (an older plain-read peer, a future one) is refused: fail closed.
+INTRO_VERSION = 0x03
+INTRO_HKDF_INFO = b"OMNI_BLE_INTRO_V1"
+INTRO_NONCE_BYTES = 16
+INTRO_PROOF_BYTES = 32
+INTRO_MAX_PAYLOAD = 1024
+INTRO_SESSION_TTL_S = 30.0
+INTRO_MAX_SESSIONS = 8
+INTRO_RATE_BURST = 6
+INTRO_RATE_PER_S = 0.1                 # one new server session per 10 s after the burst
+INTRO_SEEN_MAX = 4096
+M_HELLO, M_CHALLENGE, M_PROOF, M_ACCEPT, M_FINISH = 1, 2, 3, 4, 5
+
+
+def intro_key(mesh_key: bytes) -> bytes:
+    return hkdf32(mesh_key, INTRO_HKDF_INFO)
+
+
+def _intro_proof(k: bytes, who: bytes, nc: bytes, ns: bytes) -> bytes:
+    return hmac.new(k, INTRO_HKDF_INFO + b"/" + who + bytes([INTRO_VERSION]) + nc + ns, hashlib.sha256).digest()
+
+
+def _session_key(k: bytes, nc: bytes, ns: bytes) -> bytes:
+    return hkdf32(k, INTRO_HKDF_INFO + b"/session", salt=nc + ns)
+
+
+def _aead(key: bytes, direction: int, mtype: int, data: bytes, seal: bool) -> bytes:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    nonce = bytes([direction]) + b"\x00" * 11
+    aad = bytes([INTRO_VERSION, mtype])
+    return AESGCM(key).encrypt(nonce, data, aad) if seal else AESGCM(key).decrypt(nonce, data, aad)
+
+
+def _msg(mtype: int, body: bytes) -> bytes:
+    return bytes([INTRO_VERSION, mtype]) + body
+
+
+class IntroError(Exception):
+    """A refused handshake step. The caller closes the connection and answers nothing."""
+
+
+class BleIntro:
+    """Both roles of the GATT introduction handshake. Session state is in memory only, bounded and
+    short-lived; nonces, keys and payloads are never logged or written anywhere."""
+
+    def __init__(self, clock=time.time):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._sessions = {}
+        self._seen = {}                    # nonce -> first seen (replay guard), bounded
+        self._tokens = float(INTRO_RATE_BURST)
+        self._refill_at = clock()
+        self.counts = {"started": 0, "completed": 0, "refused": 0, "rate_limited": 0}
+
+    # -- helpers --
+    def _prune(self, now):
+        for sid in [s for s, v in self._sessions.items() if now - v["t"] > INTRO_SESSION_TTL_S]:
+            del self._sessions[sid]
+        if len(self._seen) > INTRO_SEEN_MAX:
+            for n in sorted(self._seen, key=self._seen.get)[:len(self._seen) - INTRO_SEEN_MAX]:
+                del self._seen[n]
+
+    def _fresh(self, nonce: bytes, now) -> bool:
+        if nonce in self._seen:
+            return False
+        self._seen[nonce] = now
+        return True
+
+    def _take_token(self, now) -> bool:
+        self._tokens = min(float(INTRO_RATE_BURST), self._tokens + (now - self._refill_at) * INTRO_RATE_PER_S)
+        self._refill_at = now
+        if self._tokens < 1.0:
+            return False
+        self._tokens -= 1.0
+        return True
+
+    def _refuse(self, sid, why):
+        self._sessions.pop(sid, None)
+        self.counts["refused"] += 1
+        raise IntroError(why)
+
+    @staticmethod
+    def _parse(msg, mtype: int, n: int = None, at_least: int = None) -> bytes:
+        msg = bytes(msg or b"")
+        if len(msg) < 2 or msg[0] != INTRO_VERSION:
+            raise IntroError("version")
+        if msg[1] != mtype:
+            raise IntroError("unexpected message")
+        body = msg[2:]
+        if (n is not None and len(body) != n) or (at_least is not None and len(body) < at_least):
+            raise IntroError("length")
+        return body
+
+    def open_sessions(self) -> int:
+        with self._lock:
+            self._prune(self._clock())
+            return len(self._sessions)
+
+    # -- client: we resolved the peer's 0xFFA0 token, so we know which pairing key to prove --
+    def client_start(self, peer_id: str, key: bytes, payload: bytes) -> tuple:
+        if len(payload) > INTRO_MAX_PAYLOAD:
+            raise IntroError("payload too large")
+        now = self._clock()
+        with self._lock:
+            self._prune(now)
+            if len(self._sessions) >= INTRO_MAX_SESSIONS:
+                self.counts["rate_limited"] += 1
+                raise IntroError("busy")
+            nc = secrets.token_bytes(INTRO_NONCE_BYTES)
+            self._seen[nc] = now
+            sid = secrets.token_hex(12)
+            self._sessions[sid] = {"role": "c", "stage": M_HELLO, "t": now, "nc": nc, "k": key,
+                                   "peer": peer_id, "payload": payload}
+            self.counts["started"] += 1
+            return sid, _msg(M_HELLO, nc)
+
+    def client_step(self, sid: str, msg: bytes) -> dict:
+        now = self._clock()
+        with self._lock:
+            self._prune(now)
+            s = self._sessions.get(sid)
+            if not s or s["role"] != "c":
+                raise IntroError("no such session")
+            try:
+                if s["stage"] == M_HELLO:
+                    ns = self._parse(msg, M_CHALLENGE, n=INTRO_NONCE_BYTES)
+                    if ns == s["nc"] or not self._fresh(ns, now):
+                        self._refuse(sid, "replayed nonce")
+                    s.update(stage=M_PROOF, ns=ns)
+                    return {"reply": _msg(M_PROOF, _intro_proof(s["k"], b"client", s["nc"], ns)), "done": False}
+                if s["stage"] == M_PROOF:
+                    body = self._parse(msg, M_ACCEPT, at_least=INTRO_PROOF_BYTES + 16)
+                    proof, ct = body[:INTRO_PROOF_BYTES], body[INTRO_PROOF_BYTES:]
+                    if not hmac.compare_digest(proof, _intro_proof(s["k"], b"server", s["nc"], s["ns"])):
+                        self._refuse(sid, "bad server proof")
+                    ks = _session_key(s["k"], s["nc"], s["ns"])
+                    try:
+                        peer_payload = _aead(ks, 0x01, M_ACCEPT, ct, False)
+                    except Exception:
+                        self._refuse(sid, "bad ciphertext")
+                    reply = _msg(M_FINISH, _aead(ks, 0x02, M_FINISH, s["payload"], True))
+                    del self._sessions[sid]
+                    self.counts["completed"] += 1
+                    return {"reply": reply, "done": True, "peer": s["peer"], "payload": peer_payload}
+            except IntroError as e:
+                self._sessions.pop(sid, None)
+                if str(e) not in ("replayed nonce", "bad server proof", "bad ciphertext"):
+                    self.counts["refused"] += 1
+                raise
+            self._refuse(sid, "unexpected message")
+
+    # -- server: anyone may connect; nothing but a random nonce goes out before the client's proof --
+    def server_step(self, sid, msg: bytes, candidates, payload_for) -> dict:
+        """candidates: [(peer_id, intro key)] of every pairing. payload_for(peer_id) -> our introduction
+        bytes, built only once a proof has named the pairing."""
+        now = self._clock()
+        with self._lock:
+            self._prune(now)
+            if not sid:
+                try:
+                    nc = self._parse(msg, M_HELLO, n=INTRO_NONCE_BYTES)
+                except IntroError:
+                    self.counts["refused"] += 1
+                    raise
+                if not self._take_token(now) or len(self._sessions) >= INTRO_MAX_SESSIONS:
+                    self.counts["rate_limited"] += 1
+                    raise IntroError("rate limited")
+                if not self._fresh(nc, now):
+                    self.counts["refused"] += 1
+                    raise IntroError("replayed nonce")
+                ns = secrets.token_bytes(INTRO_NONCE_BYTES)
+                self._seen[ns] = now
+                sid = secrets.token_hex(12)
+                self._sessions[sid] = {"role": "s", "stage": M_CHALLENGE, "t": now, "nc": nc, "ns": ns}
+                self.counts["started"] += 1
+                return {"sid": sid, "reply": _msg(M_CHALLENGE, ns), "done": False}
+            s = self._sessions.get(sid)
+            if not s or s["role"] != "s":
+                self.counts["refused"] += 1
+                raise IntroError("no such session")
+            try:
+                if s["stage"] == M_CHALLENGE:
+                    proof = self._parse(msg, M_PROOF, n=INTRO_PROOF_BYTES)
+                    match = None
+                    for peer_id, k in candidates:
+                        if hmac.compare_digest(proof, _intro_proof(k, b"client", s["nc"], s["ns"])):
+                            match = (peer_id, k)
+                            break
+                    if not match:
+                        raise IntroError("unpaired")
+                    payload = payload_for(match[0])
+                    if len(payload) > INTRO_MAX_PAYLOAD:
+                        raise IntroError("payload too large")
+                    ks = _session_key(match[1], s["nc"], s["ns"])
+                    s.update(stage=M_ACCEPT, peer=match[0], ks=ks)
+                    return {"sid": sid, "done": False,
+                            "reply": _msg(M_ACCEPT, _intro_proof(match[1], b"server", s["nc"], s["ns"]) +
+                                          _aead(ks, 0x01, M_ACCEPT, payload, True))}
+                if s["stage"] == M_ACCEPT:
+                    ct = self._parse(msg, M_FINISH, at_least=16)
+                    try:
+                        peer_payload = _aead(s["ks"], 0x02, M_FINISH, ct, False)
+                    except Exception:
+                        raise IntroError("bad ciphertext")
+                    del self._sessions[sid]
+                    self.counts["completed"] += 1
+                    return {"sid": sid, "reply": b"", "done": True, "peer": s["peer"], "payload": peer_payload}
+                raise IntroError("unexpected message")
+            except IntroError:
+                self._sessions.pop(sid, None)
+                self.counts["refused"] += 1
+                raise
 
 
 # ---- BLE encounters (daemon v8.35.0) --------------------------------------------------------
