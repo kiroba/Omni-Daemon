@@ -182,6 +182,10 @@ def paired_line(peer: dict) -> str:
 ENC_TITLE = "People you met"
 ENC_HINT = ("When this is on, Omni nodes on the same Wi-Fi that also have it on swap your display name the first "
             "time you meet, then sync feeds. Nothing else about you is shared. Off by default.")
+# v8.35.0: phones with Bluetooth encounters (Omni Node 0.6.6+) can meet without a shared Wi-Fi.
+ENC_HINT_BLE = ("When this is on, Omni nodes nearby that also have it on (same Wi-Fi, or close by over Bluetooth) "
+                "swap your display name the first time you meet, then sync feeds. Over Bluetooth your phone "
+                "sends only a random id that changes every 15 minutes. Off by default.")
 ENC_SWITCH = "Meet people nearby"
 ENC_NAME = "Display name"
 ENC_NAME_HOWTO = "1 to 32 characters. No email addresses or phone numbers. Only people you meet in person see it."

@@ -108,6 +108,22 @@ over POST :5005/p2p/encounter, stored locally only (card, first/last met, count;
 data), never gossiped or in the feed. Each meeting triggers a rate-limited catch-up with that peer.
 Loopback :5000 /api/encounters (GET, DELETE), /api/encounters/settings (POST), /api/encounters/<id> (DELETE).
 node-health lists "encounters" in "features". See Admin/docs/ENCOUNTERS.md.
+BLE encounters (v8.35.0): loopback GET /api/encounters/ble hands the phone shell the rotating enc id framed
+for a 0xFFA3 Bluetooth advertisement (no key, node id or name in it); POST /api/encounters/ble/sightings takes
+the enc ids it heard (memory only) and finishes the meeting with the existing /p2p/encounter handshake over
+whatever transport already reaches a candidate peer. Feature "ble_encounters".
+BLE private discovery (v8.35.0): the 0xFFA0 advert no longer carries the node key. Loopback GET /api/ble/advert
+gives a rotating resolvable token (HKDF "OMNI_BLE_RPA_V1" of each pairing's mesh key, ~15 min + jitter, frame
+version 0x02); POST /api/ble/nearby resolves heard tokens against paired keys only. Feature "ble_rpa".
+BLE introduction handshake (v8.36.0): GET /api/ble/introduction is gone; the GATT exchange runs through loopback
+POST /api/ble/intro - nonces both ways, the client proves the pairing first (HMAC keyed by HKDF "OMNI_BLE_INTRO_V1"
+of the pairing's mesh key), then the server, and only then do introductions move, AES-GCM-sealed under a session
+key from both nonces. Protocol byte INTRO_VERSION (0x03); anything else fails closed. Feature "ble_intro_v3".
+Wi-Fi Aware (v8.36.0): GET /api/radio/aware-token + POST /api/radio/aware-resolve; the publish carries a resolvable
+token (HKDF "OMNI_AWARE_RPA_V1"), never the key; POST /api/sync/peers takes {"rpa"} for wifi_aware. Feature "aware_rpa".
+Aware passphrase (v8.36.1): POST /api/radio/aware-psk {"peer", "own"} (loopback + local token, always) gives the
+data-path passphrase HKDF(mesh key, "OMNI_AWARE_PSK_V1") bound to both tokens; unknown peers get 404. Feature "aware_psk".
+See Admin/docs/BLE_DISCOVERY.md.
 See Admin/docs/GAMES_MATCH.md.
 Peer update cache (v8.30.0): Admin/omni_updates.py keeps the newest verified Omniverse update manifest
 (Ed25519 over canonical JSON, key pinned to the release workflow's OMNI_OTA_PUBKEY; no downgrade) and the
@@ -145,6 +161,13 @@ BLE_NEARBY = ble_engine.BleNearbyRegistry()
 # via POST /api/ble/met after a GATT exchange. Persistent (ble_met_path()),
 # never on the radio-peer TTL. Bound to its file at startup.
 BLE_MET = ble_engine.BleMetStore()
+# BLE resolvable token (v8.35.0): what the 0xFFA0 advert carries instead of a key prefix.
+# Keyed per pairing (HKDF of the pairing's mesh key); see GET /api/ble/advert.
+BLE_RPA = ble_engine.RpaAdvert()
+# v8.36.0: GATT introduction handshake (mutual pairing proof before any identity moves) and the
+# Wi-Fi Aware publish token (same frame shape, its own HKDF label).
+BLE_INTRO = ble_engine.BleIntro()
+BLE_AWARE = ble_engine.RpaAdvert()
 import omni_updates as upd
 import io
 import collections
@@ -158,7 +181,7 @@ import http.client
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.33.6"
+VERSION = "8.36.1"
 # v8.28.0: optional features this node serves, listed in GET :9100/api/v1/telemetry/node-health "features"
 # so an app can probe one without trial requests. Older nodes have no "features" key (treat as []).
 NODE_FEATURES = []
@@ -312,6 +335,15 @@ def add_radio_peer(data: dict) -> tuple:
     node_hash = str(data.get("node_hash") or "")[:66]
     now = time.time()
     key = (host, port)
+    if transport == "wifi_aware" and data.get("rpa") is not None:
+        # v8.36.0: an Aware peer comes with its resolvable token, never a key; it must be a pairing.
+        node_hash = _aware_resolve(str(data.get("rpa"))) or ""
+        if not node_hash:
+            with STATE.lock:
+                prev = STATE.radio_peers.get(key)
+            if not prev or prev.get("transport") != "wifi_aware" or not prev.get("node_hash"):
+                return {"status": "ERROR", "message": "not a paired peer"}, 403
+            node_hash = prev["node_hash"]            # token rotated since; keep the earlier resolution
     with STATE.lock:
         for k in [k for k, v in STATE.radio_peers.items() if now - v["last_seen"] > RADIO_PEER_TTL]:
             del STATE.radio_peers[k]
@@ -4123,19 +4155,59 @@ def _checkins_db():
     return conn
 
 
+def _ble_rpa_candidates() -> list:
+    """[(peer pubkey, rpa key)] for every pairing, sorted so frames and resolution are stable.
+    Pairings are the only holders of a key that can make or resolve a 0xFFA0 token."""
+    out = []
+    for e in STATE.paired.entries():
+        mk = e.get("mesh_key") or b""
+        if len(mk) == 32:
+            out.append((e["pubkey"], ble_engine.rpa_key(mk)))
+    return sorted(out)
+
+
+def ble_advert() -> dict:
+    """GET :5000/api/ble/advert (loopback): the 0xFFA0 service data the radio layer should advertise
+    now. A rotating token only paired peers resolve; never a byte of the node key. With no pairing
+    nobody could resolve it, so the advert is off (`enabled: false`). The radio layer restarts the
+    advertisement whenever `service_data_hex` changes, so the random address rotates with it."""
+    cands = _ble_rpa_candidates()
+    cur = BLE_RPA.current(STATE.node_id, [k for _, k in cands])
+    frame = cur["frame"]
+    return {"status": "OK", "enabled": bool(frame), "reason": "" if frame else "no_paired_peers",
+            "service_uuid": ble_engine.OMNI_BLE_SERVICE_UUID_STR, "service_data_hex": frame.hex(),
+            "frame_version": ble_engine.RPA_FRAME_VERSION, "rotate_s": ble_engine.RPA_PERIOD_S,
+            "expires_in_s": cur["expires_in_s"]}
+
+
 def ble_nearby_report(data) -> tuple:
-    """POST :5000/api/ble/nearby (loopback + local token): the node's radio layer
-    reports the BLE key prefixes it heard on service 0xFFA0. A sighting is a hint
-    only - it never creates a peer and is never written to disk.
-    Body: {"seen": ["<32 hex>", ...]} (at most 64 per report)."""
+    """POST :5000/api/ble/nearby (loopback + local token): the node's radio layer reports the raw
+    0xFFA0 service data it heard (hex). Each value is resolved against the paired keys: a match
+    records that paired peer as nearby (in memory, never on disk); anything else - a stranger, a
+    replay from an older period, a legacy key-prefix frame - is counted and dropped, never stored.
+    Body: {"seen": ["<40 hex>", ...]} (at most 64). Answer: {kept, unresolved, nearby, resolved}
+    where `resolved` echoes the frames that matched, so the radio layer knows whom to introduce
+    itself to (it never learns who they are from this answer)."""
     if not isinstance(data, dict):
         return {"status": "ERROR", "message": "body must be a JSON object"}, 400
     seen = data.get("seen")
     if not isinstance(seen, list) or len(seen) > 64:
-        return {"status": "ERROR", "message": "'seen' must be a list of at most 64 key prefixes"}, 400
-    kept = sum(1 for pre in seen if BLE_NEARBY.note(pre))
+        return {"status": "ERROR", "message": "'seen' must be a list of at most 64 service-data values"}, 400
+    cands = _ble_rpa_candidates()
+    kept, unresolved, resolved = 0, 0, []
+    for raw in seen:
+        frame = ble_engine.parse_rpa_frame(raw) if isinstance(raw, str) else None
+        peer = ble_engine.resolve_rpa_frame(frame, cands) if frame else None
+        if peer and BLE_NEARBY.note(ble_engine.key_prefix_hex(peer)):
+            kept += 1
+            resolved.append(frame.hex())
+        else:
+            unresolved += 1
+            BLE_NEARBY.rejected += 1
     TELEMETRY.inc("ble_sightings_reported", kept)
-    return {"status": "OK", "kept": kept, "nearby": BLE_NEARBY.snapshot()["nearby"]}, 200
+    TELEMETRY.inc("ble_sightings_unresolved", unresolved)
+    return {"status": "OK", "kept": kept, "unresolved": unresolved, "resolved": resolved,
+            "nearby": BLE_NEARBY.snapshot()["nearby"]}, 200
 
 
 def ble_met_report(data) -> tuple:
@@ -4198,20 +4270,189 @@ def ble_met_report(data) -> tuple:
     return {"status": "OK", "stored": True, "registered": registered, "node_id": node_id}, 200
 
 
-def ble_introduction() -> dict:
-    """GET :5000/api/ble/introduction (loopback): this node's own signed BLE introduction,
-    for the radio layer to serve over GATT. The signature is make_hello()'s
-    (omni.p2p.hello.v1, 5-minute window) - the radio layer re-fetches it on its refresh
-    tick. Endpoints are deliberately absent: the radio layer knows the phone's current
-    addresses better than the daemon does, and endpoints are unsigned dial hints in the
-    met record anyway. The name is the encounters display name when the user set one."""
+def _own_introduction() -> dict:
+    """This node's signed BLE introduction (make_hello()'s omni.p2p.hello.v1 signature, 5-minute window).
+    Since v8.36.0 it is never served in the clear: it leaves this node only inside a completed GATT
+    handshake (ble_intro_step), encrypted to a peer that proved the pairing. The name is the encounters
+    display name when the user set one."""
     h = make_hello()
     try:
         name = ENCOUNTERS.display_name or ""
     except Exception:
         name = ""
-    return {"status": "OK", "node_id": h["node_id"], "mesh_id": STATE.mesh_id,
-            "name": name, "ts": h["ts"], "sig": h["sig"]}
+    return {"node_id": h["node_id"], "mesh_id": STATE.mesh_id, "name": name, "ts": h["ts"], "sig": h["sig"]}
+
+
+def _pairing_keys(derive) -> list:
+    """[(peer pubkey, derive(mesh key))] for every pairing, sorted."""
+    out = []
+    for e in STATE.paired.entries():
+        mk = e.get("mesh_key") or b""
+        if len(mk) == 32:
+            out.append((e["pubkey"], derive(mk)))
+    return sorted(out)
+
+
+def _intro_endpoints(raw) -> list:
+    out = []
+    for ep in (raw if isinstance(raw, list) else [])[:4]:
+        if not isinstance(ep, dict):
+            continue
+        host = str(ep.get("host") or "").strip().strip("[]")
+        try:
+            port = int(ep.get("port") or P2P_SYNC_PORT)
+        except (TypeError, ValueError):
+            continue
+        if host and _RADIO_HOST_RE.fullmatch(host) and 0 < port < 65536:
+            out.append({"h": host, "p": port})
+    return out
+
+
+def _intro_payload(endpoints: list) -> bytes:
+    o = _own_introduction()
+    return json.dumps({"h": o["node_id"], "m": o["mesh_id"], "n": o["name"], "t": o["ts"], "s": o["sig"],
+                       "e": endpoints}, separators=(",", ":")).encode("utf-8")
+
+
+def _intro_hand_in(peer_id: str, raw: bytes) -> bool:
+    """A peer's introduction, decrypted inside a handshake whose proof named the pairing `peer_id`.
+    It must be that peer's own signed introduction (no presenting someone else's), then it goes
+    through the same checks as POST /api/ble/met."""
+    try:
+        b = json.loads(raw.decode("utf-8"))
+        if not isinstance(b, dict) or str(b.get("h", "")).lower() != peer_id:
+            raise ValueError
+        body = {"node_id": b["h"], "mesh_id": b.get("m", ""), "name": b.get("n", ""), "ts": b.get("t"),
+                "sig": b.get("s", ""), "endpoints": [{"host": e.get("h"), "port": e.get("p")}
+                                                      for e in (b.get("e") or []) if isinstance(e, dict)]}
+    except (ValueError, KeyError, TypeError, AttributeError, UnicodeDecodeError):
+        BLE_MET.rejected += 1
+        TELEMETRY.inc("ble_intro_bad_payload")
+        return False
+    _, code = ble_met_report(body)
+    return code == 200
+
+
+def ble_intro_step(data) -> tuple:
+    """POST :5000/api/ble/intro (loopback + local token, v8.36.0): one step of the GATT introduction
+    handshake (omni_ble_discovery_engine.BleIntro). The radio layer only carries bytes:
+      client start  {"role":"client","token":"<resolved 0xFFA0 frame>","endpoints":[{host,port}]} -> M1
+      client step   {"role":"client","sid","msg":"<hex from the peer>"}                       -> M3 / M5
+      server step   {"role":"server","sid"?,"msg":"<hex written by the peer>","endpoints":[..]} -> M2 / M4
+    Answer {sid, msg (hex to send, may be ""), done, close}. close=true means: drop the connection, send
+    nothing. No key, node id, nonce or token is ever logged."""
+    if not isinstance(data, dict):
+        return {"status": "ERROR", "message": "body must be a JSON object"}, 400
+    role = data.get("role")
+    sid = str(data.get("sid") or "")
+    try:
+        msg = bytes.fromhex(str(data.get("msg") or ""))
+    except ValueError:
+        return {"status": "ERROR", "message": "msg must be hex"}, 400
+    closed = lambda why, code=200: ({"status": "OK", "close": True, "done": False, "msg": "", "sid": "",
+                                     "reason": why}, code)
+    try:
+        if role == "client" and not sid:
+            frame = ble_engine.parse_rpa_frame(data.get("token")) if isinstance(data.get("token"), str) else None
+            peer = ble_engine.resolve_rpa_frame(frame, _ble_rpa_candidates()) if frame else None
+            keys = dict(_pairing_keys(ble_engine.intro_key))
+            if not peer or peer not in keys:
+                return closed("not a paired peer", 404)
+            sid, m1 = BLE_INTRO.client_start(peer, keys[peer], _intro_payload(_intro_endpoints(data.get("endpoints"))))
+            return {"status": "OK", "sid": sid, "msg": m1.hex(), "done": False, "close": False}, 200
+        if role == "client":
+            r = BLE_INTRO.client_step(sid, msg)
+        elif role == "server":
+            eps = _intro_endpoints(data.get("endpoints"))
+            r = BLE_INTRO.server_step(sid or None, msg, _pairing_keys(ble_engine.intro_key),
+                                      lambda _peer: _intro_payload(eps))
+            sid = r.get("sid", sid)
+        else:
+            return {"status": "ERROR", "message": "role must be client or server"}, 400
+    except ble_engine.IntroError as e:
+        TELEMETRY.inc("ble_intro_refused")
+        return closed(str(e), 429 if str(e) in ("rate limited", "busy") else 200)
+    met = False
+    if r.get("done"):
+        met = _intro_hand_in(r["peer"], r["payload"])
+        TELEMETRY.inc("ble_intro_completed" if met else "ble_intro_payload_refused")
+    return {"status": "OK", "sid": sid, "msg": r["reply"].hex(), "done": bool(r.get("done")),
+            "close": bool(r.get("done")), "met": met}, 200
+
+
+def aware_token() -> dict:
+    """GET :5000/api/radio/aware-token (loopback, v8.36.0): what the Wi-Fi Aware publish carries in its
+    service-specific info - a rotating resolvable frame keyed by HKDF(mesh key, "OMNI_AWARE_RPA_V1"),
+    never the node key. With no pairing there is nobody to be found by, so publishing is off."""
+    cands = _pairing_keys(ble_engine.aware_key)
+    cur = BLE_AWARE.current(STATE.node_id, [k for _, k in cands])
+    frame = cur["frame"]
+    return {"status": "OK", "enabled": bool(frame), "reason": "" if frame else "no_paired_peers",
+            "token_hex": frame.hex(), "frame_version": ble_engine.RPA_FRAME_VERSION,
+            "expires_in_s": cur["expires_in_s"]}
+
+
+def _aware_resolve(raw) -> str | None:
+    frame = ble_engine.parse_rpa_frame(raw) if isinstance(raw, str) else None
+    return ble_engine.resolve_rpa_frame(frame, _pairing_keys(ble_engine.aware_key)) if frame else None
+
+
+def aware_resolve(data) -> tuple:
+    """POST :5000/api/radio/aware-resolve (loopback + local token): {"seen": [token hex, ...]} ->
+    {"resolved": [the tokens that are paired peers]}. Who they are stays in the daemon."""
+    seen = data.get("seen") if isinstance(data, dict) else None
+    if not isinstance(seen, list) or len(seen) > 16:
+        return {"status": "ERROR", "message": "'seen' must be a list of at most 16 tokens"}, 400
+    resolved = [t.lower() for t in seen if isinstance(t, str) and _aware_resolve(t)]
+    TELEMETRY.inc("aware_tokens_unresolved", len(seen) - len(resolved))
+    return {"status": "OK", "resolved": resolved}, 200
+
+
+_AWARE_PSK_TOKEN = [None]
+
+
+def _aware_psk_authorized(handler) -> bool:
+    """aware-psk always wants the local token, even when OMNI_LOCAL_TOKEN is off for other routes."""
+    tok = STATE.local_token
+    if not tok:
+        if _AWARE_PSK_TOKEN[0] is None:
+            try:
+                _AWARE_PSK_TOKEN[0] = load_or_create_local_token()
+            except OSError:
+                return False
+        tok = _AWARE_PSK_TOKEN[0]
+    return (check_local_token(handler.headers.get(LOCAL_TOKEN_HEADER), tok)
+            or check_bearer(handler.headers.get("Authorization"), tok))
+
+
+def aware_psk(handler, data) -> tuple:
+    """POST :5000/api/radio/aware-psk (loopback + local token, v8.36.1): {"peer": the peer's Aware token,
+    "own": this node's token as the peer saw it} -> {"passphrase"} for the Wi-Fi Aware data path. Only a
+    peer token that resolves to a pairing, and an own token that resolves to this node under that same
+    pairing, get one; anything else is 404 with no passphrase. The passphrase is never logged or stored."""
+    if not _is_loopback(handler.client_address[0]):
+        return {"status": "ERROR", "message": "loopback only"}, 403
+    if not _aware_psk_authorized(handler):
+        TELEMETRY.inc("local_token_failures")
+        return {"status": "ERROR", "message": "missing or invalid local token"}, 401
+    if not isinstance(data, dict):
+        return {"status": "ERROR", "message": "expected {peer, own}"}, 400
+    peer_f = ble_engine.parse_rpa_frame(data.get("peer")) if isinstance(data.get("peer"), str) else None
+    own_f = ble_engine.parse_rpa_frame(data.get("own")) if isinstance(data.get("own"), str) else None
+    if peer_f is None or own_f is None or peer_f == own_f:
+        return {"status": "ERROR", "message": "'peer' and 'own' must be two Aware tokens"}, 400
+    peer_id = ble_engine.resolve_rpa_frame(peer_f, _pairing_keys(ble_engine.aware_key))
+    mk = b""
+    for e in STATE.paired.entries() if peer_id else []:
+        if e.get("pubkey") == peer_id and len(e.get("mesh_key") or b"") == 32:
+            mk = e["mesh_key"]
+            break
+    if not mk or ble_engine.resolve_rpa_frame(own_f, [(STATE.node_id, ble_engine.aware_key(mk))]) != STATE.node_id:
+        TELEMETRY.inc("aware_psk_refused")
+        return {"status": "ERROR", "message": "unknown peer"}, 404
+    TELEMETRY.inc("aware_psk_issued")
+    return {"status": "OK", "passphrase": ble_engine.aware_passphrase(mk, peer_f, own_f)}, 200
+
 
 def app_checkin(data) -> tuple:
     try:
@@ -4353,8 +4594,8 @@ def build_telemetry_summary() -> dict:
          "counts": {"sent": c("beacons_sent"), "accepted": c("beacons_accepted"),
                     "rejected_signature": c("beacons_rejected_signature"),
                     "rejected_mesh": c("beacons_rejected_mesh")}},
-        {"id": "ble_discovery", "name": "BLE discovery (0xFFA0, proximity only)",
-         "state": "up", "detail": "sightings reported by the node radio layer; hints only, never peers",
+        {"id": "ble_discovery", "name": "BLE discovery (0xFFA0 resolvable token, proximity only)",
+         "state": "up", "detail": "rotating tokens only paired peers resolve; hints only, never peers",
          "last_seen_ago_s": BLE_NEARBY.snapshot()["last_seen_ago_s"], "nearby": BLE_NEARBY.snapshot()["nearby"],
          "counts": {"reports": BLE_NEARBY.snapshot()["reports"], "rejected": BLE_NEARBY.snapshot()["rejected"],
                     "met": BLE_MET.count(), "met_accepted": BLE_MET.snapshot()["accepted"],
@@ -4441,8 +4682,9 @@ def build_telemetry_summary() -> dict:
                       "detail": "module present in the daemon tree but not run by the live server; "
                                 "events relay over HTTP /p2p/sync"},
         "ble_discovery": {"state": "wired", "module": "Admin/omni_ble_discovery_engine.py",
-                          "detail": "the node radio layer reports 0xFFA0 key-prefix sightings to "
-                                    "POST /api/ble/nearby; node-health 'ble' shows who is near. "
+                          "detail": "the node radio layer advertises a rotating 0xFFA0 token only paired "
+                                    "peers resolve (no key bytes on air) and reports what it hears to "
+                                    "POST /api/ble/nearby; node-health 'ble' shows paired peers near. "
                                     "Proximity only: sightings never create peers"},
         "nat_hole_punching": {"state": "not_wired", "module": "Admin/omni_ice_cgnat_hole_puncher.py",
                               "detail": "module present but not wired in; nodes behind NAT meet "
@@ -4821,7 +5063,8 @@ USER_GET_ROUTES = {
     "/api/profile": lambda h, q: get_profile(q),
     "/api/profile/list": lambda h, q: list_profiles(q),
     "/api/hub/card": lambda h, q: (hub_card(), 200) if not q else ({"status": "ERROR", "message": "no parameters accepted"}, 400),
-    "/api/ble/introduction": lambda h, q: (ble_introduction(), 200) if not q else ({"status": "ERROR", "message": "no parameters accepted"}, 400),
+    "/api/ble/advert": lambda h, q: (ble_advert(), 200) if not q else ({"status": "ERROR", "message": "no parameters accepted"}, 400),
+    "/api/radio/aware-token": lambda h, q: (aware_token(), 200) if not q else ({"status": "ERROR", "message": "no parameters accepted"}, 400),
     "/api/invites/redeem": lambda h, q: invites_redeem(q, h.client_address[0]),
     "/api/social/thread": lambda h, q: social_thread(q),
     "/api/social/counts": lambda h, q: social_counts(q),
@@ -4837,6 +5080,9 @@ USER_POST_ROUTES = {
     "/api/telemetry/app-checkin": (4 * 1024, lambda h, d: app_checkin(d)),
     "/api/ble/nearby": (4 * 1024, lambda h, d: ble_nearby_report(d)),
     "/api/ble/met": (8 * 1024, lambda h, d: ble_met_report(d)),
+    "/api/ble/intro": (8 * 1024, lambda h, d: ble_intro_step(d)),             # v8.36.0, loopback only
+    "/api/radio/aware-resolve": (4 * 1024, lambda h, d: aware_resolve(d)),    # v8.36.0, loopback only
+    "/api/radio/aware-psk": (2 * 1024, lambda h, d: aware_psk(h, d)),        # v8.36.1, loopback + local token
 }
 
 
@@ -6336,6 +6582,10 @@ class EncounterStore:
             self.enabled, self.display_name = enabled, name
             if not enabled:
                 self.done.clear()
+                try:
+                    BLE_ENC.clear()     # v8.35.0: Bluetooth sightings go with it
+                except NameError:
+                    pass
             self._save()
             return {"status": "OK", "enabled": self.enabled, "display_name": self.display_name}, 200
 
@@ -6518,11 +6768,207 @@ def encounters_list() -> dict:
         hs = dict(ENCOUNTERS.handshakes)
     items = ENCOUNTERS.view()
     return {"status": "OK", "enabled": ENCOUNTERS.enabled, "display_name": ENCOUNTERS.display_name,
-            "count": len(items), "encounters": items, "handshakes": hs, "healing": heal}
+            "count": len(items), "encounters": items, "handshakes": hs, "healing": heal,
+            "ble": BLE_ENC.view()}      # v8.35.0: Bluetooth sightings (counts only)
+
+
+# === BLE encounters (v8.35.0) ====================================================================
+# Two phones meeting with no shared Wi-Fi. The phone shell (Omni Node) owns the Bluetooth radio:
+#   * GET  :5000/api/encounters/ble             -> the current rotating `enc` id framed for the 0xFFA3
+#     advertisement (omni_ble_discovery_engine.encode_enc_service_data). enabled=false and no id while
+#     encounters are off, so the phone stops advertising.
+#   * POST :5000/api/encounters/ble/sightings   {"seen": ["<32 hex enc>", ...]} -> the enc ids the phone
+#     heard. Kept in memory only (enc -> last seen, bounded, 2 rotations + 60 s), never on disk, no device
+#     address. A sighting carries no IP, so the daemon finishes the meeting over whatever transport already
+#     reaches a peer: it runs the EXISTING encounter handshake (POST :5005/p2p/encounter, client hello bound
+#     to the sighted enc) against the reachable candidates (fresh radio peers such as Wi-Fi Aware, nodes met
+#     over BLE introductions, fresh LAN peers), at most BLE_ENC_PROBE_MAX per pass. Only the peer whose
+#     current/previous enc matches accepts the hello (others answer 401), so a sighting can't be completed
+#     by the wrong node. No new :5005 wire format.
+# Both endpoints are loopback-only (never in REMOTE_*_PATHS), plus the local token when on.
+BLE_ENC_TTL_S = 2 * ENCOUNTER_ROTATE_S + 60
+BLE_ENC_MAX = 256
+BLE_ENC_REPORT_MAX = 32
+BLE_ENC_PROBE_MAX = max(1, int(_env_float("OMNI_BLE_ENC_PROBE_MAX", 6)))
+BLE_ENC_PROBE_GAP_S = ENCOUNTER_RETRY_S     # per (enc, address)
+
+
+class BleEncounterSightings:
+    """In-memory: rotating enc ids heard over BLE, and which (enc, address) pairs were already tried."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.seen = {}          # enc -> last seen (time.time())
+        self.probed = {}        # (enc, host, port) -> last probe (memory only)
+        self.busy = False
+        self.stats = {"reports": 0, "kept": 0, "ignored": 0, "probes": 0, "resolved": 0, "last_resolved_at": None}
+
+    def _prune(self, now: float):
+        self.seen = {k: t for k, t in self.seen.items() if now - t < BLE_ENC_TTL_S}
+        self.probed = {k: t for k, t in self.probed.items() if now - t < max(BLE_ENC_PROBE_GAP_S, BLE_ENC_TTL_S)}
+
+    def note(self, encs: list, now: float = None) -> tuple:
+        """(kept, ignored). Own ids and malformed values are ignored."""
+        now = time.time() if now is None else now
+        kept = ignored = 0
+        with self.lock:
+            self._prune(now)
+            self.stats["reports"] += 1
+            for enc in encs:
+                e = enc.strip().lower() if isinstance(enc, str) else None
+                if not e or not _ENC_ID_RE.fullmatch(e) or ENCOUNTERS.is_my_beacon_id(e):
+                    ignored += 1
+                    continue
+                self.seen[e] = now
+                kept += 1
+            if len(self.seen) > BLE_ENC_MAX:
+                for k in sorted(self.seen, key=self.seen.get)[: len(self.seen) - BLE_ENC_MAX]:
+                    del self.seen[k]
+            self.stats["kept"] += kept
+            self.stats["ignored"] += ignored
+        return kept, ignored
+
+    def pending(self, now: float = None) -> list:
+        """Fresh sighted ids no handshake has finished with yet, freshest first."""
+        now = time.time() if now is None else now
+        with ENCOUNTERS.lock:
+            done = dict(ENCOUNTERS.done)
+        with self.lock:
+            self._prune(now)
+            items = sorted(self.seen.items(), key=lambda kv: -kv[1])
+        gap = 2 * ENCOUNTER_ROTATE_S + 60
+        return [e for e, _ in items if not (e in done and now - done[e] < gap)]
+
+    def claim(self, enc: str, host: str, port: int) -> bool:
+        now = time.time()
+        with self.lock:
+            k = (enc, host, int(port))
+            if now - self.probed.get(k, -1e18) < BLE_ENC_PROBE_GAP_S:
+                return False
+            self.probed[k] = now
+            self.stats["probes"] += 1
+            return True
+
+    def clear(self):
+        with self.lock:
+            self.seen.clear()
+            self.probed.clear()
+
+    def view(self) -> dict:
+        now = time.time()
+        with self.lock:
+            self._prune(now)
+            return dict(self.stats, sightings=len(self.seen))
+
+
+BLE_ENC = BleEncounterSightings()
+
+
+def ble_encounter_candidates() -> list:
+    """(host, port) pairs a sighted peer might be reachable at, without any BLE address: fresh radio
+    peers (Wi-Fi Aware data paths, phone-reported), nodes met over a BLE introduction (their endpoints,
+    inside the dial window), then fresh LAN peers. Deduplicated, in that order."""
+    out = []
+    for host, port, _ in radio_peers_fresh():
+        out.append((host, int(port)))
+    for host, port, _ in BLE_MET.dial_targets():
+        out.append((host, int(port)))
+    now = time.time()
+    with STATE.lock:
+        out += [(p["ip"], int(p.get("port", P2P_SYNC_PORT))) for p in STATE.active_peers.values()
+                if now - p["last_seen"] < 15.0]
+    seen, uniq = set(), []
+    for c in out:
+        if c not in seen and not ((c[0] == LOCAL_IP or _is_loopback(c[0])) and c[1] == P2P_SYNC_PORT):
+            seen.add(c)
+            uniq.append(c)
+    return uniq
+
+
+def _ble_encounter_resolve():
+    """One pass (in a thread, one at a time): for each pending sighted enc, try the encounter handshake
+    against up to BLE_ENC_PROBE_MAX candidates. A match finishes the meeting exactly like a LAN beacon
+    would (record, then the rate-limited catch-up)."""
+    try:
+        for enc in BLE_ENC.pending():
+            if not ENCOUNTERS.enabled:
+                return
+            tried = 0
+            for host, port in ble_encounter_candidates():
+                if tried >= BLE_ENC_PROBE_MAX:
+                    break
+                if not BLE_ENC.claim(enc, host, port):
+                    continue
+                tried += 1
+                try:
+                    out = encounter_handshake(host, port, enc)
+                except Exception:
+                    continue           # not that peer (401), unreachable, or encounters off there
+                ENCOUNTERS.finished(enc)
+                with ENCOUNTERS.lock:
+                    ENCOUNTERS.handshakes["ok"] += 1
+                with BLE_ENC.lock:
+                    BLE_ENC.stats["resolved"] += 1
+                    BLE_ENC.stats["last_resolved_at"] = int(time.time())
+                TELEMETRY.inc("encounter_handshakes_ok")
+                TELEMETRY.inc("ble_encounters_resolved")
+                if out.get("first"):
+                    print(f"[✓] Encounter (Bluetooth sighting): met someone new (record {out['record']})", flush=True)
+                try:
+                    encounter_heal(host, port)
+                except Exception as e:
+                    print(f"[!] Encounter catch-up failed: {type(e).__name__}", flush=True)
+                break
+    finally:
+        with BLE_ENC.lock:
+            BLE_ENC.busy = False
+
+
+def _ble_encounter_kick() -> bool:
+    with BLE_ENC.lock:
+        if BLE_ENC.busy:
+            return False
+        BLE_ENC.busy = True
+    threading.Thread(target=_ble_encounter_resolve, name="ble-encounters", daemon=True).start()
+    return True
+
+
+def ble_encounter_advert() -> dict:
+    """GET /api/encounters/ble: what the phone should advertise right now."""
+    base = {"status": "OK", "service_uuid": ble_engine.ENC_SERVICE_UUID_STR, "rotate_s": int(ENCOUNTER_ROTATE_S)}
+    if not ENCOUNTERS.enabled:
+        return dict(base, enabled=False, enc=None, service_data_hex="", expires_in_s=0)
+    enc = ENCOUNTERS.beacon_id()
+    with ENCOUNTERS.lock:
+        left = max(0.0, ENCOUNTERS.enc_at + ENCOUNTER_ROTATE_S - time.time())
+    return dict(base, enabled=True, enc=enc, service_data_hex=ble_engine.encode_enc_service_data(enc).hex(),
+                expires_in_s=round(left, 1))
+
+
+def ble_encounter_sightings(data) -> tuple:
+    """POST /api/encounters/ble/sightings {"seen": [enc, ...]}."""
+    if not ENCOUNTERS.enabled:
+        BLE_ENC.clear()
+        return {"status": "ERROR", "message": "encounters are off on this node"}, 409
+    if not isinstance(data, dict) or set(data) != {"seen"} or not isinstance(data["seen"], list) \
+            or len(data["seen"]) > BLE_ENC_REPORT_MAX:
+        return {"status": "ERROR",
+                "message": f"body must be {{\"seen\": [up to {BLE_ENC_REPORT_MAX} encounter ids]}}"}, 400
+    kept, ignored = BLE_ENC.note(data["seen"])
+    TELEMETRY.inc("ble_encounter_sightings", kept)
+    pending = BLE_ENC.pending()
+    started = _ble_encounter_kick() if pending else False
+    return {"status": "OK", "kept": kept, "ignored": ignored, "pending": len(pending),
+            "candidates": len(ble_encounter_candidates()), "resolving": started or BLE_ENC.busy}, 200
 
 
 NODE_FEATURES.append("encounters")
 NODE_FEATURES.append("ble_discovery")
+NODE_FEATURES.append("ble_encounters")
+NODE_FEATURES.append("ble_rpa")          # v8.35.0: 0xFFA0 carries a resolvable rotating token, never key bytes
+NODE_FEATURES.append("ble_intro_v3")     # v8.36.0: GATT introduction only after mutual pairing proof (encrypted)
+NODE_FEATURES.append("aware_rpa")        # v8.36.0: Wi-Fi Aware publish carries a resolvable token, never the key
+NODE_FEATURES.append("aware_psk")        # v8.36.1: per-pairing, per-session Wi-Fi Aware passphrase (no shared one)
 # === end encounters ==============================================================================
 
 
@@ -6615,6 +7061,16 @@ class ContinuityIPCHandler(BaseHTTPRequestHandler):
                 _deny(self, 403, "loopback only")
                 return
             self._send_json(200, pair_list() if path == "/api/pair/list" else pair_offer_view())
+            return
+        if path == "/api/encounters/ble":
+            # v8.35.0, loopback only (never in REMOTE_GET_PATHS), plus the local token when on.
+            if not _is_loopback(self.client_address[0]):
+                _deny(self, 403, "loopback only")
+                return
+            if query:
+                self._send_json(400, {"status": "ERROR", "message": "no parameters accepted"})
+                return
+            self._send_json(200, ble_encounter_advert())
             return
         if path == "/api/encounters":
             # v8.29.0, loopback only (never in REMOTE_GET_PATHS), plus the local token when on.
@@ -6774,6 +7230,16 @@ class ContinuityIPCHandler(BaseHTTPRequestHandler):
             else:
                 resp, status = pair_remove(data)
             self._send_json(status, resp)
+            return
+        if self.path == "/api/encounters/ble/sightings":
+            # v8.35.0, loopback only (never in REMOTE_POST_PATHS).
+            if not _is_loopback(self.client_address[0]):
+                _deny(self, 403, "loopback only")
+                return
+            data, ok = self._read_small_json(4096)
+            if ok:
+                resp, status = ble_encounter_sightings(data)
+                self._send_json(status, resp)
             return
         if self.path == "/api/encounters/settings":
             # v8.29.0, loopback only (never in REMOTE_POST_PATHS).
