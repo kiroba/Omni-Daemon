@@ -1,4 +1,4 @@
-# Encounters (daemon v8.29.0, pre-alpha)
+# Encounters (daemon v8.29.0, Bluetooth sightings v8.35.0, pre-alpha)
 
 "StreetPass"-style meetings: two Omni nodes on the same network and the same mesh, both opted in, swap a
 small signed card with a display name the first time they meet, remember when they met, and then sync
@@ -60,6 +60,47 @@ Peer endpoint: `POST :5005/p2p/encounter`. Round 1 `{schema, hello}` → `{hello
 (only when a card is missing on either side) `{schema, hello, card?, want_card}` → `{hello, need_card, card?}`.
 A node with encounters off answers 404 and stores nothing.
 
+## Bluetooth encounters (daemon v8.35.0, Omni Node 0.6.6+)
+
+Two phones with **no shared Wi-Fi**. The phone shell owns the Bluetooth radio; the daemon owns the id and
+the handshake.
+
+1. While encounters are on, Omni Node asks `GET /api/encounters/ble` and advertises the answer as a
+   **separate, non-connectable** BLE advertisement: service UUID `0xFFA3`, service data = `0x01` (frame
+   version) + the 16 raw bytes of the rotating `enc` id (the same id the open UDP beacon carries). 28 bytes,
+   fits the legacy 31-byte advert. It carries no node key bytes, node id, card key, name or device data.
+   The phone restarts the advertisement whenever the id rotates, so the Bluetooth random address changes
+   with it (on stacks that give each advertising set a new address). Encounters off → `enabled: false`, no id,
+   and the phone stops advertising.
+2. Phones scanning for `0xFFA3` report what they heard: `POST /api/encounters/ble/sightings`
+   `{"seen": ["<32 hex>", ...]}` (at most 32). The daemon keeps `enc → last seen` **in memory only** (bounded,
+   2 rotations + 60 s), ignores its own ids, and never stores or logs a Bluetooth address.
+3. A sighting has no IP address, so the daemon finishes the meeting over whatever transport already reaches
+   a candidate peer: fresh radio peers (Wi-Fi Aware data paths handed in by the phone), nodes met over a BLE
+   introduction (v8.33, their endpoints inside the dial window), then fresh LAN peers. It runs the existing
+   `POST :5005/p2p/encounter` handshake with the client hello bound to the sighted id, at most 6 candidates per
+   pass (`OMNI_BLE_ENC_PROBE_MAX`), each (id, address) at most once per `OMNI_ENCOUNTER_RETRY_S`. Only the node
+   whose current/previous id matches accepts the hello (everyone else answers 401), so a sighting can't be
+   completed by the wrong node. Success = the same record + rate-limited catch-up as a LAN meeting.
+
+| Call (loopback `:5000` + local token) | Body / answer |
+| --- | --- |
+| `GET /api/encounters/ble` | `{enabled, enc, service_uuid: "0000FFA3-…", service_data_hex: "01"+enc, rotate_s, expires_in_s}`; off: `enabled: false, enc: null, service_data_hex: ""` |
+| `POST /api/encounters/ble/sightings` | `{"seen": [enc, ...]}` → `{kept, ignored, pending, candidates, resolving}`. 409 while encounters are off (and sightings are dropped), 400 on a bad body |
+
+`GET /api/encounters` gains `ble: {sightings, reports, kept, ignored, probes, resolved, last_resolved_at}`
+(counts only). node-health lists `"ble_encounters"` in `features`.
+
+**Limits (honest):**
+- Bluetooth only *finds* the peer. If no transport reaches it (no Wi-Fi Aware data path, no common network,
+  no earlier BLE introduction endpoints), the sighting stays pending until it expires; nothing is exchanged.
+- A wrong candidate sees our card-key hello (a signed proof, no name), same as any same-mesh peer on the LAN.
+- The older `0xFFA0` advertisement (v8.32 discovery, v8.33 introductions) still carries the first 16 bytes of
+  the node key and runs whether or not encounters are on, so a nearby scanner can already recognise the phone.
+  Like the LAN `node_id` trade-off above, the `0xFFA3` id adds no new linkability, but true unlinkability over
+  Bluetooth needs that advert changed too (open question for the next PR).
+- Not yet run on real phones (see the Omni-Node-Daemon PR).
+
 ## Swarm healing
 
 After every successful handshake (a new meeting, a rotated id, or a known peer coming back after a gap) the
@@ -76,12 +117,14 @@ there is no new feed format.
 | `OMNI_ENCOUNTER_CATCHUP_GAP_S` | 300 | healing rate limit per peer |
 | `OMNI_ENCOUNTER_RETRY_S` | 60 | min gap between handshake attempts per address |
 | `OMNI_ENCOUNTER_MEET_GAP_S` | 1800 | gap that counts as a new meeting |
+| `OMNI_BLE_ENC_PROBE_MAX` | 6 | candidates tried per Bluetooth-sighted id per pass |
 | `OMNI_OPEN_BEACON_TARGETS` | - | extra unicast `host:udpport` targets for open beacons (labs, tests, Wi-Fi that drops broadcast) |
 
 ## Not done yet
 
-- **No Bluetooth (BLE).** LAN / same network only. BLE encounters belong in a later Omni-Node (Kotlin) PR
-  that hands peers to the daemon.
+- **Bluetooth finds, but doesn't carry.** Since v8.35.0 phones can discover each other's rotating id over BLE,
+  but the handshake itself still needs an IP path (Wi-Fi Aware, a common network, a hotspot). A card exchange
+  over GATT is not built.
 - **Untested on real phones.** Verified with two daemons on one machine over loopback
   (`tests/test_encounters.py`); not on Android, real Wi-Fi, or client-isolating access points.
 - App UI: the shared Omni Node core (v8.31.0) has a "People you met" section (switch, display name, list,

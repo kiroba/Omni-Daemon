@@ -108,6 +108,10 @@ over POST :5005/p2p/encounter, stored locally only (card, first/last met, count;
 data), never gossiped or in the feed. Each meeting triggers a rate-limited catch-up with that peer.
 Loopback :5000 /api/encounters (GET, DELETE), /api/encounters/settings (POST), /api/encounters/<id> (DELETE).
 node-health lists "encounters" in "features". See Admin/docs/ENCOUNTERS.md.
+BLE encounters (v8.35.0): loopback GET /api/encounters/ble hands the phone shell the rotating enc id framed
+for a 0xFFA3 Bluetooth advertisement (no key, node id or name in it); POST /api/encounters/ble/sightings takes
+the enc ids it heard (memory only) and finishes the meeting with the existing /p2p/encounter handshake over
+whatever transport already reaches a candidate peer. Feature "ble_encounters".
 See Admin/docs/GAMES_MATCH.md.
 Peer update cache (v8.30.0): Admin/omni_updates.py keeps the newest verified Omniverse update manifest
 (Ed25519 over canonical JSON, key pinned to the release workflow's OMNI_OTA_PUBKEY; no downgrade) and the
@@ -158,7 +162,7 @@ import http.client
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.33.6"
+VERSION = "8.35.0"
 # v8.28.0: optional features this node serves, listed in GET :9100/api/v1/telemetry/node-health "features"
 # so an app can probe one without trial requests. Older nodes have no "features" key (treat as []).
 NODE_FEATURES = []
@@ -6336,6 +6340,10 @@ class EncounterStore:
             self.enabled, self.display_name = enabled, name
             if not enabled:
                 self.done.clear()
+                try:
+                    BLE_ENC.clear()     # v8.35.0: Bluetooth sightings go with it
+                except NameError:
+                    pass
             self._save()
             return {"status": "OK", "enabled": self.enabled, "display_name": self.display_name}, 200
 
@@ -6518,11 +6526,203 @@ def encounters_list() -> dict:
         hs = dict(ENCOUNTERS.handshakes)
     items = ENCOUNTERS.view()
     return {"status": "OK", "enabled": ENCOUNTERS.enabled, "display_name": ENCOUNTERS.display_name,
-            "count": len(items), "encounters": items, "handshakes": hs, "healing": heal}
+            "count": len(items), "encounters": items, "handshakes": hs, "healing": heal,
+            "ble": BLE_ENC.view()}      # v8.35.0: Bluetooth sightings (counts only)
+
+
+# === BLE encounters (v8.35.0) ====================================================================
+# Two phones meeting with no shared Wi-Fi. The phone shell (Omni Node) owns the Bluetooth radio:
+#   * GET  :5000/api/encounters/ble             -> the current rotating `enc` id framed for the 0xFFA3
+#     advertisement (omni_ble_discovery_engine.encode_enc_service_data). enabled=false and no id while
+#     encounters are off, so the phone stops advertising.
+#   * POST :5000/api/encounters/ble/sightings   {"seen": ["<32 hex enc>", ...]} -> the enc ids the phone
+#     heard. Kept in memory only (enc -> last seen, bounded, 2 rotations + 60 s), never on disk, no device
+#     address. A sighting carries no IP, so the daemon finishes the meeting over whatever transport already
+#     reaches a peer: it runs the EXISTING encounter handshake (POST :5005/p2p/encounter, client hello bound
+#     to the sighted enc) against the reachable candidates (fresh radio peers such as Wi-Fi Aware, nodes met
+#     over BLE introductions, fresh LAN peers), at most BLE_ENC_PROBE_MAX per pass. Only the peer whose
+#     current/previous enc matches accepts the hello (others answer 401), so a sighting can't be completed
+#     by the wrong node. No new :5005 wire format.
+# Both endpoints are loopback-only (never in REMOTE_*_PATHS), plus the local token when on.
+BLE_ENC_TTL_S = 2 * ENCOUNTER_ROTATE_S + 60
+BLE_ENC_MAX = 256
+BLE_ENC_REPORT_MAX = 32
+BLE_ENC_PROBE_MAX = max(1, int(_env_float("OMNI_BLE_ENC_PROBE_MAX", 6)))
+BLE_ENC_PROBE_GAP_S = ENCOUNTER_RETRY_S     # per (enc, address)
+
+
+class BleEncounterSightings:
+    """In-memory: rotating enc ids heard over BLE, and which (enc, address) pairs were already tried."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.seen = {}          # enc -> last seen (time.time())
+        self.probed = {}        # (enc, host, port) -> last probe (memory only)
+        self.busy = False
+        self.stats = {"reports": 0, "kept": 0, "ignored": 0, "probes": 0, "resolved": 0, "last_resolved_at": None}
+
+    def _prune(self, now: float):
+        self.seen = {k: t for k, t in self.seen.items() if now - t < BLE_ENC_TTL_S}
+        self.probed = {k: t for k, t in self.probed.items() if now - t < max(BLE_ENC_PROBE_GAP_S, BLE_ENC_TTL_S)}
+
+    def note(self, encs: list, now: float = None) -> tuple:
+        """(kept, ignored). Own ids and malformed values are ignored."""
+        now = time.time() if now is None else now
+        kept = ignored = 0
+        with self.lock:
+            self._prune(now)
+            self.stats["reports"] += 1
+            for enc in encs:
+                e = enc.strip().lower() if isinstance(enc, str) else None
+                if not e or not _ENC_ID_RE.fullmatch(e) or ENCOUNTERS.is_my_beacon_id(e):
+                    ignored += 1
+                    continue
+                self.seen[e] = now
+                kept += 1
+            if len(self.seen) > BLE_ENC_MAX:
+                for k in sorted(self.seen, key=self.seen.get)[: len(self.seen) - BLE_ENC_MAX]:
+                    del self.seen[k]
+            self.stats["kept"] += kept
+            self.stats["ignored"] += ignored
+        return kept, ignored
+
+    def pending(self, now: float = None) -> list:
+        """Fresh sighted ids no handshake has finished with yet, freshest first."""
+        now = time.time() if now is None else now
+        with ENCOUNTERS.lock:
+            done = dict(ENCOUNTERS.done)
+        with self.lock:
+            self._prune(now)
+            items = sorted(self.seen.items(), key=lambda kv: -kv[1])
+        gap = 2 * ENCOUNTER_ROTATE_S + 60
+        return [e for e, _ in items if not (e in done and now - done[e] < gap)]
+
+    def claim(self, enc: str, host: str, port: int) -> bool:
+        now = time.time()
+        with self.lock:
+            k = (enc, host, int(port))
+            if now - self.probed.get(k, -1e18) < BLE_ENC_PROBE_GAP_S:
+                return False
+            self.probed[k] = now
+            self.stats["probes"] += 1
+            return True
+
+    def clear(self):
+        with self.lock:
+            self.seen.clear()
+            self.probed.clear()
+
+    def view(self) -> dict:
+        now = time.time()
+        with self.lock:
+            self._prune(now)
+            return dict(self.stats, sightings=len(self.seen))
+
+
+BLE_ENC = BleEncounterSightings()
+
+
+def ble_encounter_candidates() -> list:
+    """(host, port) pairs a sighted peer might be reachable at, without any BLE address: fresh radio
+    peers (Wi-Fi Aware data paths, phone-reported), nodes met over a BLE introduction (their endpoints,
+    inside the dial window), then fresh LAN peers. Deduplicated, in that order."""
+    out = []
+    for host, port, _ in radio_peers_fresh():
+        out.append((host, int(port)))
+    for host, port, _ in BLE_MET.dial_targets():
+        out.append((host, int(port)))
+    now = time.time()
+    with STATE.lock:
+        out += [(p["ip"], int(p.get("port", P2P_SYNC_PORT))) for p in STATE.active_peers.values()
+                if now - p["last_seen"] < 15.0]
+    seen, uniq = set(), []
+    for c in out:
+        if c not in seen and not ((c[0] == LOCAL_IP or _is_loopback(c[0])) and c[1] == P2P_SYNC_PORT):
+            seen.add(c)
+            uniq.append(c)
+    return uniq
+
+
+def _ble_encounter_resolve():
+    """One pass (in a thread, one at a time): for each pending sighted enc, try the encounter handshake
+    against up to BLE_ENC_PROBE_MAX candidates. A match finishes the meeting exactly like a LAN beacon
+    would (record, then the rate-limited catch-up)."""
+    try:
+        for enc in BLE_ENC.pending():
+            if not ENCOUNTERS.enabled:
+                return
+            tried = 0
+            for host, port in ble_encounter_candidates():
+                if tried >= BLE_ENC_PROBE_MAX:
+                    break
+                if not BLE_ENC.claim(enc, host, port):
+                    continue
+                tried += 1
+                try:
+                    out = encounter_handshake(host, port, enc)
+                except Exception:
+                    continue           # not that peer (401), unreachable, or encounters off there
+                ENCOUNTERS.finished(enc)
+                with ENCOUNTERS.lock:
+                    ENCOUNTERS.handshakes["ok"] += 1
+                with BLE_ENC.lock:
+                    BLE_ENC.stats["resolved"] += 1
+                    BLE_ENC.stats["last_resolved_at"] = int(time.time())
+                TELEMETRY.inc("encounter_handshakes_ok")
+                TELEMETRY.inc("ble_encounters_resolved")
+                if out.get("first"):
+                    print(f"[✓] Encounter (Bluetooth sighting): met someone new (record {out['record']})", flush=True)
+                try:
+                    encounter_heal(host, port)
+                except Exception as e:
+                    print(f"[!] Encounter catch-up failed: {type(e).__name__}", flush=True)
+                break
+    finally:
+        with BLE_ENC.lock:
+            BLE_ENC.busy = False
+
+
+def _ble_encounter_kick() -> bool:
+    with BLE_ENC.lock:
+        if BLE_ENC.busy:
+            return False
+        BLE_ENC.busy = True
+    threading.Thread(target=_ble_encounter_resolve, name="ble-encounters", daemon=True).start()
+    return True
+
+
+def ble_encounter_advert() -> dict:
+    """GET /api/encounters/ble: what the phone should advertise right now."""
+    base = {"status": "OK", "service_uuid": ble_engine.ENC_SERVICE_UUID_STR, "rotate_s": int(ENCOUNTER_ROTATE_S)}
+    if not ENCOUNTERS.enabled:
+        return dict(base, enabled=False, enc=None, service_data_hex="", expires_in_s=0)
+    enc = ENCOUNTERS.beacon_id()
+    with ENCOUNTERS.lock:
+        left = max(0.0, ENCOUNTERS.enc_at + ENCOUNTER_ROTATE_S - time.time())
+    return dict(base, enabled=True, enc=enc, service_data_hex=ble_engine.encode_enc_service_data(enc).hex(),
+                expires_in_s=round(left, 1))
+
+
+def ble_encounter_sightings(data) -> tuple:
+    """POST /api/encounters/ble/sightings {"seen": [enc, ...]}."""
+    if not ENCOUNTERS.enabled:
+        BLE_ENC.clear()
+        return {"status": "ERROR", "message": "encounters are off on this node"}, 409
+    if not isinstance(data, dict) or set(data) != {"seen"} or not isinstance(data["seen"], list) \
+            or len(data["seen"]) > BLE_ENC_REPORT_MAX:
+        return {"status": "ERROR",
+                "message": f"body must be {{\"seen\": [up to {BLE_ENC_REPORT_MAX} encounter ids]}}"}, 400
+    kept, ignored = BLE_ENC.note(data["seen"])
+    TELEMETRY.inc("ble_encounter_sightings", kept)
+    pending = BLE_ENC.pending()
+    started = _ble_encounter_kick() if pending else False
+    return {"status": "OK", "kept": kept, "ignored": ignored, "pending": len(pending),
+            "candidates": len(ble_encounter_candidates()), "resolving": started or BLE_ENC.busy}, 200
 
 
 NODE_FEATURES.append("encounters")
 NODE_FEATURES.append("ble_discovery")
+NODE_FEATURES.append("ble_encounters")
 # === end encounters ==============================================================================
 
 
@@ -6615,6 +6815,16 @@ class ContinuityIPCHandler(BaseHTTPRequestHandler):
                 _deny(self, 403, "loopback only")
                 return
             self._send_json(200, pair_list() if path == "/api/pair/list" else pair_offer_view())
+            return
+        if path == "/api/encounters/ble":
+            # v8.35.0, loopback only (never in REMOTE_GET_PATHS), plus the local token when on.
+            if not _is_loopback(self.client_address[0]):
+                _deny(self, 403, "loopback only")
+                return
+            if query:
+                self._send_json(400, {"status": "ERROR", "message": "no parameters accepted"})
+                return
+            self._send_json(200, ble_encounter_advert())
             return
         if path == "/api/encounters":
             # v8.29.0, loopback only (never in REMOTE_GET_PATHS), plus the local token when on.
@@ -6774,6 +6984,16 @@ class ContinuityIPCHandler(BaseHTTPRequestHandler):
             else:
                 resp, status = pair_remove(data)
             self._send_json(status, resp)
+            return
+        if self.path == "/api/encounters/ble/sightings":
+            # v8.35.0, loopback only (never in REMOTE_POST_PATHS).
+            if not _is_loopback(self.client_address[0]):
+                _deny(self, 403, "loopback only")
+                return
+            data, ok = self._read_small_json(4096)
+            if ok:
+                resp, status = ble_encounter_sightings(data)
+                self._send_json(status, resp)
             return
         if self.path == "/api/encounters/settings":
             # v8.29.0, loopback only (never in REMOTE_POST_PATHS).

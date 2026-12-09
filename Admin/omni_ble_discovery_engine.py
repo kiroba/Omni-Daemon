@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ==============================================================================
-OMNIVERSE BLE DISCOVERY ENGINE [v2.0.0] - daemon v8.32.0
+OMNIVERSE BLE DISCOVERY ENGINE [v2.1.0] - daemon v8.32.0 (+ encounter frame, v8.35.0)
 ==============================================================================
 Proximity discovery over Bluetooth Low Energy, wired into the live daemon.
 
@@ -79,6 +79,41 @@ def decode_service_data(data) -> str | None:
     if not isinstance(data, (bytes, bytearray)) or len(data) < KEY_PREFIX_BYTES:
         return None
     return bytes(data[:KEY_PREFIX_BYTES]).hex()
+
+
+# ---- BLE encounters (daemon v8.35.0) --------------------------------------------------------
+# A SEPARATE advertisement from the 0xFFA0 key-prefix one above: service UUID 0xFFA3 whose
+# service data is one frame-version byte followed by the 16 raw bytes of the daemon's rotating
+# encounter id (the same random `enc` the open UDP beacon carries, rotating every 15 min). It
+# carries NO key bytes, node id, name or device data. Legacy 31-byte budget: flags (3) +
+# 16-bit service UUID list (4) + service data (2 + 2 + 17) = 28 bytes.
+ENC_SERVICE_UUID = 0xFFA3
+ENC_SERVICE_UUID_STR = "0000FFA3-0000-1000-8000-00805F9B34FB"
+ENC_FRAME_VERSION = 0x01
+ENC_ID_BYTES = 16
+ENC_FRAME_BYTES = 1 + ENC_ID_BYTES
+
+
+def encode_enc_service_data(enc_hex: str) -> bytes:
+    """Service-data bytes for UUID 0xFFA3: version byte + the 16-byte encounter id."""
+    raw = bytes.fromhex(str(enc_hex))
+    if len(raw) != ENC_ID_BYTES:
+        raise ValueError("encounter id must be 16 bytes (32 hex)")
+    return bytes([ENC_FRAME_VERSION]) + raw
+
+
+def decode_enc_service_data(data) -> str | None:
+    """The encounter id (32 lowercase hex) from 0xFFA3 service data, or None. Exactly one
+    version-1 frame is accepted; anything else (other versions, wrong length) is refused, so a
+    future frame format can't be misread as an id."""
+    if isinstance(data, str):
+        try:
+            data = bytes.fromhex(data)
+        except ValueError:
+            return None
+    if not isinstance(data, (bytes, bytearray)) or len(data) != ENC_FRAME_BYTES or data[0] != ENC_FRAME_VERSION:
+        return None
+    return bytes(data[1:]).hex()
 
 
 class BleNearbyRegistry:
