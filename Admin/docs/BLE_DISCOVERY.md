@@ -1,29 +1,64 @@
 # BLE discovery (daemon v8.32.0)
 
 Proximity discovery over Bluetooth Low Energy: which Omni nodes are physically
-near this one. Engine: `Admin/omni_ble_discovery_engine.py` (v2.0.0).
+near this one. Engine: `Admin/omni_ble_discovery_engine.py`.
 
-## Wire format — the one already in the field
+## Wire format: a resolvable private token (v8.35.0)
 
-The Omni Node Android app (`NodeRadio.kt`) advertises BLE service UUID **0xFFA0**
-whose service-data value is the **first 16 bytes of the node's Ed25519 public
-key**, and scans for the same. The daemon engine encodes/decodes exactly that
-(`encode_service_data` / `decode_service_data`, `key_prefix_hex` mirrors
-NodeRadio's `keyPrefix()`), so daemon and every phone build see each other.
+**No stable identifier is broadcast over Bluetooth, in any mode.** Until v8.35.0
+the `0xFFA0` service data was the first 16 bytes of the node key, which let any
+scanner track the phone. That frame is gone and is refused if heard.
+
+The Omni Node app (`NodeRadio.kt`) now advertises service UUID **0xFFA0** with
+20 bytes of service data, built by the daemon (`GET :5000/api/ble/advert`):
+
+```
+version 0x02 (1) | nonce (4, random) | 3 x tag (5 each)
+tag = HMAC-SHA256(K, 0x02 | period u64 BE | nonce | advertiser pubkey)[:5]
+K   = HKDF-SHA256(ikm = the pairing's mesh key, salt = "", info = "OMNI_BLE_RPA_V1")
+period = floor(unix time / 900)
+```
+
+- One tag slot per **paired** peer key (quiet-mesh pairings hold a shared mesh
+  key), up to 3; with more pairings a different window of 3 is covered each
+  period, so every peer gets a slot at least every ceil(n/3) periods. Unused
+  slots are random and slots are shuffled, so the frame is always 20 bytes of
+  noise to a stranger and does not reveal how many pairings exist.
+- **Rotation:** a new nonce/tag set every ~15 minutes, switched 0–90 s after
+  the period boundary (random jitter), and at once when pairings change. The
+  phone restarts the advertisement whenever the frame changes, so the
+  Bluetooth random address rotates in step with the token.
+- **Resolving:** a node tries each paired key over the current and previous
+  period (`RPA_GRACE_PERIODS = 1`). A stranger's frame, a replay from an
+  older period, or a legacy key-prefix frame resolves to nothing. Binding the
+  advertiser key into the tag means a node never mistakes its own advert for
+  its peer's.
+- **No pairing → no advert:** with no shared key nobody could resolve a token,
+  so `/api/ble/advert` answers `enabled: false` and the phone does not
+  advertise `0xFFA0` at all (it still scans).
+- **Legacy budget:** flags 3 + 16-bit UUID list 4 + service data 2+2+20 = 31
+  bytes. No device name, no TX power.
+- **Old peers fail closed:** the version byte (0x02) is checked; the old
+  16-byte frame has none and is dropped. An old phone that hears a new frame
+  sees random bytes it cannot match to anyone.
 
 ## Flow
+
+`GET :5000/api/ble/advert` (loopback) →
+`{enabled, reason, service_uuid, service_data_hex, frame_version, rotate_s, expires_in_s}`.
 
 Phone radios are unreachable from Python on Android, so the radio layer reports
 what it hears:
 
-`POST :5000/api/ble/nearby` (loopback + local token only; never served over the
-remote hub)
+`POST :5000/api/ble/nearby` (local token)
 ```json
-{"seen": ["<32 hex key prefix>", "..."]}
+{"seen": ["<40 hex service data>", "..."]}
 ```
-At most 64 prefixes per report. The daemon keeps them in an in-memory registry
-(90 s freshness — the same window NodeRadio uses — bounded at 256, oldest
-evicted). Own advertisements and malformed prefixes are refused and counted.
+At most 64 values per report. Each is resolved against the paired keys. A match
+records that paired peer (key prefix, in memory only; 90 s freshness, bounded
+at 256) and is echoed back in `resolved`, so the phone knows which device to
+open a GATT introduction with (it is never told who the peer is). Everything
+else is counted in `unresolved` and dropped; nothing about a stranger is kept.
 
 Read it back in **node-health** (`:9100` `GET /api/v1/telemetry/node-health`):
 
@@ -32,20 +67,20 @@ Read it back in **node-health** (`:9100` `GET /api/v1/telemetry/node-health`):
         "reports": 5, "rejected": 1}
 ```
 
-and in the **telemetry summary** as protocol `ble_discovery` (nearby count +
-report/refusal counters); the summary's `capabilities.ble_discovery` state is
-`wired`. Node-health also lists `ble_discovery` in `features`.
+`prefixes` are only ever *paired* peers this node resolved (local view, never
+on air). Node-health lists `ble_discovery` and `ble_rpa` in `features`.
 
 ## Trust and privacy
 
-- A sighting is a **hint, never a peer**: it carries no address, proves nothing,
-  and never creates a sync relationship. Peers are still made only by signed
-  beacons, quiet-mesh pairing, addressed radio peers (see RADIO_PEERS.md), or
-  WAN dial-out. BLE's job is to say "a node is near — try Wi-Fi Aware / LAN /
-  pairing now."
-- The registry holds **only key prefixes and times** — the same disclosure as
-  the beacon prefixes the summary already prints. Nothing about proximity is
-  written to disk (in-memory, pruned on read), per the no-logs posture.
+- A sighting is a **hint, never a peer**: peers are still made only by signed
+  beacons, quiet-mesh pairing, addressed radio peers (RADIO_PEERS.md), or WAN
+  dial-out.
+- Nothing about proximity is written to disk, per the no-logs posture; tokens
+  and keys are never logged.
+- **Introductions follow resolution:** the phone opens a GATT introduction only
+  with a device whose token resolved to a paired peer. Known gap: the GATT
+  server still serves the signed introduction (full key) to any device that
+  connects; encrypting it to the pairing key is a follow-up.
 
 ## Introductions: the BLE-met record (v8.33.0)
 
@@ -76,9 +111,12 @@ summary (count + key prefixes); the telemetry `ble_discovery` counts gain
 
 ## Tests
 
-`tests/test_ble_discovery.py` — wire format vs NodeRadio, own/junk refusal,
-expiry and bounds, plus a live-daemon pass: report → node-health → summary,
-asserting `active_peers` stays 0 for a sighting.
+`tests/test_ble_discovery.py` — token frame: no node-key bytes in any advert,
+31-byte budget, rotation across periods (and jitter), a paired peer resolves,
+a stranger / own advert / legacy key-prefix frame don't, replays from an older
+period fail after the grace window; registry expiry and bounds; plus a
+live-daemon pass with a seeded pairing: `/api/ble/advert` → resolve →
+`/api/ble/nearby` → node-health, `active_peers` staying 0.
 
 `tests/test_ble_met.py` — the met store (persistence, dial window, bounds)
 plus a live-daemon pass: a verified introduction registers a peer and

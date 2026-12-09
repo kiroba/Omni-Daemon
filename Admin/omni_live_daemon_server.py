@@ -112,6 +112,10 @@ BLE encounters (v8.35.0): loopback GET /api/encounters/ble hands the phone shell
 for a 0xFFA3 Bluetooth advertisement (no key, node id or name in it); POST /api/encounters/ble/sightings takes
 the enc ids it heard (memory only) and finishes the meeting with the existing /p2p/encounter handshake over
 whatever transport already reaches a candidate peer. Feature "ble_encounters".
+BLE private discovery (v8.35.0): the 0xFFA0 advert no longer carries the node key. Loopback GET /api/ble/advert
+gives a rotating resolvable token (HKDF "OMNI_BLE_RPA_V1" of each pairing's mesh key, ~15 min + jitter, frame
+version 0x02); POST /api/ble/nearby resolves heard tokens against paired keys only. Feature "ble_rpa".
+See Admin/docs/BLE_DISCOVERY.md.
 See Admin/docs/GAMES_MATCH.md.
 Peer update cache (v8.30.0): Admin/omni_updates.py keeps the newest verified Omniverse update manifest
 (Ed25519 over canonical JSON, key pinned to the release workflow's OMNI_OTA_PUBKEY; no downgrade) and the
@@ -149,6 +153,9 @@ BLE_NEARBY = ble_engine.BleNearbyRegistry()
 # via POST /api/ble/met after a GATT exchange. Persistent (ble_met_path()),
 # never on the radio-peer TTL. Bound to its file at startup.
 BLE_MET = ble_engine.BleMetStore()
+# BLE resolvable token (v8.35.0): what the 0xFFA0 advert carries instead of a key prefix.
+# Keyed per pairing (HKDF of the pairing's mesh key); see GET /api/ble/advert.
+BLE_RPA = ble_engine.RpaAdvert()
 import omni_updates as upd
 import io
 import collections
@@ -4127,19 +4134,59 @@ def _checkins_db():
     return conn
 
 
+def _ble_rpa_candidates() -> list:
+    """[(peer pubkey, rpa key)] for every pairing, sorted so frames and resolution are stable.
+    Pairings are the only holders of a key that can make or resolve a 0xFFA0 token."""
+    out = []
+    for e in STATE.paired.entries():
+        mk = e.get("mesh_key") or b""
+        if len(mk) == 32:
+            out.append((e["pubkey"], ble_engine.rpa_key(mk)))
+    return sorted(out)
+
+
+def ble_advert() -> dict:
+    """GET :5000/api/ble/advert (loopback): the 0xFFA0 service data the radio layer should advertise
+    now. A rotating token only paired peers resolve; never a byte of the node key. With no pairing
+    nobody could resolve it, so the advert is off (`enabled: false`). The radio layer restarts the
+    advertisement whenever `service_data_hex` changes, so the random address rotates with it."""
+    cands = _ble_rpa_candidates()
+    cur = BLE_RPA.current(STATE.node_id, [k for _, k in cands])
+    frame = cur["frame"]
+    return {"status": "OK", "enabled": bool(frame), "reason": "" if frame else "no_paired_peers",
+            "service_uuid": ble_engine.OMNI_BLE_SERVICE_UUID_STR, "service_data_hex": frame.hex(),
+            "frame_version": ble_engine.RPA_FRAME_VERSION, "rotate_s": ble_engine.RPA_PERIOD_S,
+            "expires_in_s": cur["expires_in_s"]}
+
+
 def ble_nearby_report(data) -> tuple:
-    """POST :5000/api/ble/nearby (loopback + local token): the node's radio layer
-    reports the BLE key prefixes it heard on service 0xFFA0. A sighting is a hint
-    only - it never creates a peer and is never written to disk.
-    Body: {"seen": ["<32 hex>", ...]} (at most 64 per report)."""
+    """POST :5000/api/ble/nearby (loopback + local token): the node's radio layer reports the raw
+    0xFFA0 service data it heard (hex). Each value is resolved against the paired keys: a match
+    records that paired peer as nearby (in memory, never on disk); anything else - a stranger, a
+    replay from an older period, a legacy key-prefix frame - is counted and dropped, never stored.
+    Body: {"seen": ["<40 hex>", ...]} (at most 64). Answer: {kept, unresolved, nearby, resolved}
+    where `resolved` echoes the frames that matched, so the radio layer knows whom to introduce
+    itself to (it never learns who they are from this answer)."""
     if not isinstance(data, dict):
         return {"status": "ERROR", "message": "body must be a JSON object"}, 400
     seen = data.get("seen")
     if not isinstance(seen, list) or len(seen) > 64:
-        return {"status": "ERROR", "message": "'seen' must be a list of at most 64 key prefixes"}, 400
-    kept = sum(1 for pre in seen if BLE_NEARBY.note(pre))
+        return {"status": "ERROR", "message": "'seen' must be a list of at most 64 service-data values"}, 400
+    cands = _ble_rpa_candidates()
+    kept, unresolved, resolved = 0, 0, []
+    for raw in seen:
+        frame = ble_engine.parse_rpa_frame(raw) if isinstance(raw, str) else None
+        peer = ble_engine.resolve_rpa_frame(frame, cands) if frame else None
+        if peer and BLE_NEARBY.note(ble_engine.key_prefix_hex(peer)):
+            kept += 1
+            resolved.append(frame.hex())
+        else:
+            unresolved += 1
+            BLE_NEARBY.rejected += 1
     TELEMETRY.inc("ble_sightings_reported", kept)
-    return {"status": "OK", "kept": kept, "nearby": BLE_NEARBY.snapshot()["nearby"]}, 200
+    TELEMETRY.inc("ble_sightings_unresolved", unresolved)
+    return {"status": "OK", "kept": kept, "unresolved": unresolved, "resolved": resolved,
+            "nearby": BLE_NEARBY.snapshot()["nearby"]}, 200
 
 
 def ble_met_report(data) -> tuple:
@@ -4357,8 +4404,8 @@ def build_telemetry_summary() -> dict:
          "counts": {"sent": c("beacons_sent"), "accepted": c("beacons_accepted"),
                     "rejected_signature": c("beacons_rejected_signature"),
                     "rejected_mesh": c("beacons_rejected_mesh")}},
-        {"id": "ble_discovery", "name": "BLE discovery (0xFFA0, proximity only)",
-         "state": "up", "detail": "sightings reported by the node radio layer; hints only, never peers",
+        {"id": "ble_discovery", "name": "BLE discovery (0xFFA0 resolvable token, proximity only)",
+         "state": "up", "detail": "rotating tokens only paired peers resolve; hints only, never peers",
          "last_seen_ago_s": BLE_NEARBY.snapshot()["last_seen_ago_s"], "nearby": BLE_NEARBY.snapshot()["nearby"],
          "counts": {"reports": BLE_NEARBY.snapshot()["reports"], "rejected": BLE_NEARBY.snapshot()["rejected"],
                     "met": BLE_MET.count(), "met_accepted": BLE_MET.snapshot()["accepted"],
@@ -4445,8 +4492,9 @@ def build_telemetry_summary() -> dict:
                       "detail": "module present in the daemon tree but not run by the live server; "
                                 "events relay over HTTP /p2p/sync"},
         "ble_discovery": {"state": "wired", "module": "Admin/omni_ble_discovery_engine.py",
-                          "detail": "the node radio layer reports 0xFFA0 key-prefix sightings to "
-                                    "POST /api/ble/nearby; node-health 'ble' shows who is near. "
+                          "detail": "the node radio layer advertises a rotating 0xFFA0 token only paired "
+                                    "peers resolve (no key bytes on air) and reports what it hears to "
+                                    "POST /api/ble/nearby; node-health 'ble' shows paired peers near. "
                                     "Proximity only: sightings never create peers"},
         "nat_hole_punching": {"state": "not_wired", "module": "Admin/omni_ice_cgnat_hole_puncher.py",
                               "detail": "module present but not wired in; nodes behind NAT meet "
@@ -4825,6 +4873,7 @@ USER_GET_ROUTES = {
     "/api/profile": lambda h, q: get_profile(q),
     "/api/profile/list": lambda h, q: list_profiles(q),
     "/api/hub/card": lambda h, q: (hub_card(), 200) if not q else ({"status": "ERROR", "message": "no parameters accepted"}, 400),
+    "/api/ble/advert": lambda h, q: (ble_advert(), 200) if not q else ({"status": "ERROR", "message": "no parameters accepted"}, 400),
     "/api/ble/introduction": lambda h, q: (ble_introduction(), 200) if not q else ({"status": "ERROR", "message": "no parameters accepted"}, 400),
     "/api/invites/redeem": lambda h, q: invites_redeem(q, h.client_address[0]),
     "/api/social/thread": lambda h, q: social_thread(q),
@@ -6723,6 +6772,7 @@ def ble_encounter_sightings(data) -> tuple:
 NODE_FEATURES.append("encounters")
 NODE_FEATURES.append("ble_discovery")
 NODE_FEATURES.append("ble_encounters")
+NODE_FEATURES.append("ble_rpa")          # v8.35.0: 0xFFA0 carries a resolvable rotating token, never key bytes
 # === end encounters ==============================================================================
 
 

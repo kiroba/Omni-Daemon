@@ -95,10 +95,11 @@ the handshake.
 - Bluetooth only *finds* the peer. If no transport reaches it (no Wi-Fi Aware data path, no common network,
   no earlier BLE introduction endpoints), the sighting stays pending until it expires; nothing is exchanged.
 - A wrong candidate sees our card-key hello (a signed proof, no name), same as any same-mesh peer on the LAN.
-- The older `0xFFA0` advertisement (v8.32 discovery, v8.33 introductions) still carries the first 16 bytes of
-  the node key and runs whether or not encounters are on, so a nearby scanner can already recognise the phone.
-  Like the LAN `node_id` trade-off above, the `0xFFA3` id adds no new linkability, but true unlinkability over
-  Bluetooth needs that advert changed too (open question for the next PR).
+- The `0xFFA0` advertisement no longer carries node key bytes (v8.35.0, see BLE_DISCOVERY.md): it is a
+  rotating token only paired peers resolve, and it is off with no pairing. **While encounters are on, both
+  adverts run** (0xFFA0 for paired introductions, 0xFFA3 for encounters). On a phone that can run only one
+  advertisement, `0xFFA3` wins: when it fails with "too many advertisers", Omni Node stops `0xFFA0` until
+  encounters are turned off. Neither advert carries a stable identifier.
 - Not yet run on real phones (see the Omni-Node-Daemon PR).
 
 ## Swarm healing

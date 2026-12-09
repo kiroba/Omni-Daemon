@@ -175,7 +175,11 @@ class BleMetDaemonTests(unittest.TestCase):
         _, pub = make_peer()
         code, body, _ = _http(f"{self.d.ipc}/api/ble/nearby", {"seen": [pub[:32]]})
         self.assertEqual(code, 200, body)
-        self.assertEqual(body["kept"], 1)
+        self.assertEqual(body["kept"], 0)                  # legacy key-prefix frame: refused (fail closed)
+        code, adv, _ = _http(f"{self.d.ipc}/api/ble/advert")
+        self.assertEqual(code, 200, adv)
+        self.assertFalse(adv["enabled"])                   # no pairing: no 0xFFA0 advert at all
+        self.assertEqual(adv["service_data_hex"], "")
         after, _ = self.met_count()
         self.assertEqual(after, before)                    # a hint is still not a meeting
 
