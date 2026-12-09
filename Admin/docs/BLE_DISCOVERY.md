@@ -132,6 +132,29 @@ tokens are paired peers, nothing more), and `POST /api/sync/peers` takes
 `{"rpa": token}` for `wifi_aware` and resolves it in the daemon (403 for a
 stranger).
 
+## Wi-Fi Aware data-path passphrase (v8.36.1, feature `aware_psk`)
+
+Up to v8.36.0 every Node built its Aware data path with one app-wide
+passphrase, so anyone with the APK could join a Node's data path. Everything
+on `:5005` was already authenticated above the link (events are signed, quiet
+sessions and pairing are signed handshakes, the mesh header is only a name), so
+nothing could be forged — but a stranger could reach `:5005` over the Aware
+link and the link gave no confidentiality. Now:
+
+- `Kp = HKDF(pairing mesh key, "OMNI_AWARE_PSK_V1")`,
+  passphrase = base64url(`HKDF(Kp, salt = min(tA,tB)||max(tA,tB), "OMNI_AWARE_PSK_V1/session")`)
+  (43 chars). `tA`/`tB` are both peers' rotating Aware tokens (fresh nonce
+  each rotation), so both sides derive the same value, it changes every
+  rotation and per pairing, and nobody without the mesh key can derive it.
+- `POST :5000/api/radio/aware-psk {"peer": peer token, "own": our token as the
+  peer saw it}` — loopback only and **always** needs the local token (even when
+  `OMNI_LOCAL_TOKEN` is off). The peer token must resolve to a pairing and
+  `own` must resolve to this node under that same pairing; otherwise 404 and no
+  passphrase. The passphrase is never logged or stored.
+- Omni Node (0.6.8+) only builds a data path to a peer whose token resolved,
+  with this passphrase. There is no shared fallback; the hard-coded one is gone.
+- Tests: `tests/test_aware_psk.py`.
+
 ## Introductions: the BLE-met record (v8.33.0)
 
 A completed GATT handshake is more than a sighting. The peer hands over an

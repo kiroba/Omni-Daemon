@@ -121,6 +121,8 @@ of the pairing's mesh key), then the server, and only then do introductions move
 key from both nonces. Protocol byte INTRO_VERSION (0x03); anything else fails closed. Feature "ble_intro_v3".
 Wi-Fi Aware (v8.36.0): GET /api/radio/aware-token + POST /api/radio/aware-resolve; the publish carries a resolvable
 token (HKDF "OMNI_AWARE_RPA_V1"), never the key; POST /api/sync/peers takes {"rpa"} for wifi_aware. Feature "aware_rpa".
+Aware passphrase (v8.36.1): POST /api/radio/aware-psk {"peer", "own"} (loopback + local token, always) gives the
+data-path passphrase HKDF(mesh key, "OMNI_AWARE_PSK_V1") bound to both tokens; unknown peers get 404. Feature "aware_psk".
 See Admin/docs/BLE_DISCOVERY.md.
 See Admin/docs/GAMES_MATCH.md.
 Peer update cache (v8.30.0): Admin/omni_updates.py keeps the newest verified Omniverse update manifest
@@ -179,7 +181,7 @@ import http.client
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.36.0"
+VERSION = "8.36.1"
 # v8.28.0: optional features this node serves, listed in GET :9100/api/v1/telemetry/node-health "features"
 # so an app can probe one without trial requests. Older nodes have no "features" key (treat as []).
 NODE_FEATURES = []
@@ -4406,6 +4408,52 @@ def aware_resolve(data) -> tuple:
     return {"status": "OK", "resolved": resolved}, 200
 
 
+_AWARE_PSK_TOKEN = [None]
+
+
+def _aware_psk_authorized(handler) -> bool:
+    """aware-psk always wants the local token, even when OMNI_LOCAL_TOKEN is off for other routes."""
+    tok = STATE.local_token
+    if not tok:
+        if _AWARE_PSK_TOKEN[0] is None:
+            try:
+                _AWARE_PSK_TOKEN[0] = load_or_create_local_token()
+            except OSError:
+                return False
+        tok = _AWARE_PSK_TOKEN[0]
+    return (check_local_token(handler.headers.get(LOCAL_TOKEN_HEADER), tok)
+            or check_bearer(handler.headers.get("Authorization"), tok))
+
+
+def aware_psk(handler, data) -> tuple:
+    """POST :5000/api/radio/aware-psk (loopback + local token, v8.36.1): {"peer": the peer's Aware token,
+    "own": this node's token as the peer saw it} -> {"passphrase"} for the Wi-Fi Aware data path. Only a
+    peer token that resolves to a pairing, and an own token that resolves to this node under that same
+    pairing, get one; anything else is 404 with no passphrase. The passphrase is never logged or stored."""
+    if not _is_loopback(handler.client_address[0]):
+        return {"status": "ERROR", "message": "loopback only"}, 403
+    if not _aware_psk_authorized(handler):
+        TELEMETRY.inc("local_token_failures")
+        return {"status": "ERROR", "message": "missing or invalid local token"}, 401
+    if not isinstance(data, dict):
+        return {"status": "ERROR", "message": "expected {peer, own}"}, 400
+    peer_f = ble_engine.parse_rpa_frame(data.get("peer")) if isinstance(data.get("peer"), str) else None
+    own_f = ble_engine.parse_rpa_frame(data.get("own")) if isinstance(data.get("own"), str) else None
+    if peer_f is None or own_f is None or peer_f == own_f:
+        return {"status": "ERROR", "message": "'peer' and 'own' must be two Aware tokens"}, 400
+    peer_id = ble_engine.resolve_rpa_frame(peer_f, _pairing_keys(ble_engine.aware_key))
+    mk = b""
+    for e in STATE.paired.entries() if peer_id else []:
+        if e.get("pubkey") == peer_id and len(e.get("mesh_key") or b"") == 32:
+            mk = e["mesh_key"]
+            break
+    if not mk or ble_engine.resolve_rpa_frame(own_f, [(STATE.node_id, ble_engine.aware_key(mk))]) != STATE.node_id:
+        TELEMETRY.inc("aware_psk_refused")
+        return {"status": "ERROR", "message": "unknown peer"}, 404
+    TELEMETRY.inc("aware_psk_issued")
+    return {"status": "OK", "passphrase": ble_engine.aware_passphrase(mk, peer_f, own_f)}, 200
+
+
 def app_checkin(data) -> tuple:
     try:
         c = validate_checkin(data)
@@ -5034,6 +5082,7 @@ USER_POST_ROUTES = {
     "/api/ble/met": (8 * 1024, lambda h, d: ble_met_report(d)),
     "/api/ble/intro": (8 * 1024, lambda h, d: ble_intro_step(d)),             # v8.36.0, loopback only
     "/api/radio/aware-resolve": (4 * 1024, lambda h, d: aware_resolve(d)),    # v8.36.0, loopback only
+    "/api/radio/aware-psk": (2 * 1024, lambda h, d: aware_psk(h, d)),        # v8.36.1, loopback + local token
 }
 
 
@@ -6919,6 +6968,7 @@ NODE_FEATURES.append("ble_encounters")
 NODE_FEATURES.append("ble_rpa")          # v8.35.0: 0xFFA0 carries a resolvable rotating token, never key bytes
 NODE_FEATURES.append("ble_intro_v3")     # v8.36.0: GATT introduction only after mutual pairing proof (encrypted)
 NODE_FEATURES.append("aware_rpa")        # v8.36.0: Wi-Fi Aware publish carries a resolvable token, never the key
+NODE_FEATURES.append("aware_psk")        # v8.36.1: per-pairing, per-session Wi-Fi Aware passphrase (no shared one)
 # === end encounters ==============================================================================
 
 

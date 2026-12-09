@@ -47,6 +47,7 @@ re-doing the introduction.
 ==============================================================================
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -222,6 +223,35 @@ AWARE_HKDF_INFO = b"OMNI_AWARE_RPA_V1"
 
 def aware_key(mesh_key: bytes) -> bytes:
     return rpa_key(mesh_key, AWARE_HKDF_INFO)
+
+
+# ---- Wi-Fi Aware data-path passphrase (daemon v8.36.1) ---------------------------------------
+# Until v8.36.0 every Node built its Aware data path with one app-wide passphrase, so anyone holding
+# the APK could join a Node's data path. Now the passphrase is per pairing and per session:
+#   Kp   = HKDF-SHA256(pairing mesh key, info "OMNI_AWARE_PSK_V1")
+#   OKM  = HKDF-SHA256(Kp, salt = min(tA, tB) || max(tA, tB), info "OMNI_AWARE_PSK_V1/session")
+#   pass = base64url(OKM) without padding (43 ASCII chars; Android wants 8-63)
+# tA / tB are the two peers' rotating Aware tokens (each carries a fresh random nonce per rotation), so
+# both sides derive the same value, every rotation gives a new one, and nobody without the pairing's
+# mesh key can derive it. There is no shared fallback: an unresolved peer gets no passphrase at all.
+AWARE_PSK_HKDF_INFO = b"OMNI_AWARE_PSK_V1"
+
+
+def aware_psk_key(mesh_key: bytes) -> bytes:
+    return hkdf32(mesh_key, AWARE_PSK_HKDF_INFO)
+
+
+def aware_passphrase(mesh_key: bytes, token_a, token_b) -> str:
+    """The Wi-Fi Aware passphrase for one pairing and one pair of tokens (order-independent).
+    Raises ValueError for a missing key, a malformed token or two equal tokens. Never log the result."""
+    if not isinstance(mesh_key, (bytes, bytearray)) or len(mesh_key) != 32:
+        raise ValueError("no pairing key")
+    a, b = parse_rpa_frame(token_a), parse_rpa_frame(token_b)
+    if a is None or b is None or a == b:
+        raise ValueError("bad tokens")
+    lo, hi = sorted((a, b))
+    okm = hkdf32(aware_psk_key(bytes(mesh_key)), AWARE_PSK_HKDF_INFO + b"/session", salt=lo + hi)
+    return base64.urlsafe_b64encode(okm).rstrip(b"=").decode("ascii")
 
 
 # ---- GATT introduction handshake (daemon v8.36.0) --------------------------------------------
