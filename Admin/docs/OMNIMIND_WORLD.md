@@ -58,8 +58,12 @@ review or checkpoint signed by anyone else is stored and relayed but **not count
 
 Entry `attrs` by kind (all optional):
 - lore: `era`, `canon`
-- place: `region`, `biome`, `coords` [x, y]
-- npc: `persona`, `archetype`, `traits[]`, `difficulty` 1-10, `home`, `trait_hash`, `layers[]`, `stats` {power, agility, wit, resolve}, `seed`
+- place: `region`, `biome`, `coords` [x, y], `tier`, `progression`
+- npc: `persona`, `archetype`, `traits[]`, `difficulty` 1-10, `home`, `trait_hash`, `layers[]`, `stats` {power, agility, wit, resolve}, `seed`, `tier`, `progression`
+- lore also takes `tier`, `progression`. `tier` is `starting` / `locked` / `hidden` / `creator`
+  (see Plaza seed below); entries without a tier are open, as before. List/search reads annotate
+  every entry with `attrs` and a derived `access` (`open` / `locked` / `hidden` / `creator-only`),
+  and `hidden` / `creator` tiers are not listed or searched unless `include_hidden=1`.
 - quest: `giver`, `steps[]`, `reward`, `difficulty` 1-10, `place`
 - item: `rarity`, `slot`, `power` 0-100
 
@@ -105,6 +109,41 @@ new heads. A re-run with no changes stores nothing. (A new place or npc in
 the lore file needs a row in the script's `PLACES` / `NPCS` tables, or it
 seeds as lore; the run output lists every entry with its kind, so a wrong
 kind is visible.)
+
+## Plaza seed + Cube presentation data (hybrid seeding)
+
+Ruled Dec 8, 2026; logic in `Admin/omni_plaza_seed.py`, tests in `tests/test_plaza_seed.py`.
+The starting world is a signed canon bundle (28 entries, `source.generator: "plaza-seed"`):
+
+- **Open (`tier: starting`)**: Hub arrival, Plaza centre (`coords [0, 0]`), Seed Desk, Games
+  Avenue, Arcade, Brawler Arena, Card Tables, Gathering Circle, Front Porch, Storefronts/Market,
+  Ranch, Home Space, and the guides Vey, Sprout, Sage, Eldergrove (`archetype: guide`).
+- **Known but locked (`tier: locked`)**: Frontier (`progression: 1`, first), then Cube
+  (`progression: 2`, second). Listed and searchable, annotated `access: "locked"` — never open.
+- **Distant/hidden (`tier: hidden`)**: Wild (`progression: 3`, late), Amalgam (`progression: 4`,
+  last). Not listed/searched by default; `include_hidden=1` opts in, annotated `access: "hidden"`.
+- **Creator-only (`tier: creator`)**: Watchtower. Not listed/searched by default, annotated
+  `access: "creator-only"`. From inside, the Watchtower sees the Cube entirely.
+- **Cube presentation data first, not a visual build**: shells, materials, light, sound, room
+  archetypes, heart rooms and visibility rules as structured data (`CUBE_PRESENTATION` /
+  `cube_presentation()`), seeded as locked lore entries `cube-shells`, `cube-materials`,
+  `cube-light`, `cube-sound`, `cube-room-archetypes`, `cube-heart-rooms`, `cube-visibility`.
+  Visibility: enemies appear only when a Halo sees them; the interior is not shown from outside.
+- Personal-community Nodes are idea only and are not built.
+
+**Hybrid seeding.** Auto, once: the first `GET /api/omnimind/world` read of a node whose world is
+empty stores the bundle with the node key through the same signed store path as the lore seed
+(refused when the node key is not an owner; opt out with `OMNI_PLAZA_SEED=0`). A non-empty world is
+never touched by the auto path — restarts do not reseed and local evolution is never overwritten,
+and a lore-seeded world (above) is left exactly as it is. Later bundle versions are manual only:
+`python3 Admin/omni_plaza_seed.py --manual` from the node's data directory skips unchanged entries
+and stores changed ones as the next version with `parent` = the head event id, like the lore
+re-seed. `--dry-run` builds and validates the bundle and stores nothing. No user content is
+autopublished by any of this; autopublish stays as set above.
+
+Proof (tests): a fresh empty node reaches the starting world on its first world read; a restart
+after local evolution stores nothing and the evolved entry survives; locked/hidden/creator tiers
+are not exposed as open in list, search or item reads; read paths show the starting set.
 
 ## Generators (full nodes)
 
@@ -236,6 +275,7 @@ key can't sign person events.
 | `OMNI_OMNIMIND_MAX_PER_PASS` | 5 | requests answered per pass |
 | `OMNI_OMNIMIND_CHECKPOINT_EVERY` | 25 | new heads between checkpoints |
 | `OMNI_OMNIMIND_BLOCKLIST_FILE` | none | extra blocklist terms |
+| `OMNI_PLAZA_SEED` | on | `0` = never auto-seed the Plaza canon bundle into an empty world |
 
 ## Not built yet
 
