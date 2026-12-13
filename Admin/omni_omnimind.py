@@ -79,6 +79,11 @@ FLAG_REASONS = ("unsafe", "offensive", "copyright", "spam", "broken", "off_canon
 REVIEW_DECISIONS = ("reject", "keep", "remove")
 REVIEW_REASONS = ("unsafe", "low_quality", "duplicate", "off_canon", "copyright", "other")
 ROLES = ("mini", "full")
+# Plaza seed tiers (Admin/omni_plaza_seed.py): starting = open from first run; locked = known but
+# not open (Frontier, Cube); hidden = distant, not listed by default (Wild, Amalgam);
+# creator = creator-only (Watchtower), not listed by default. No tier (legacy entries) = open.
+TIERS = ("starting", "locked", "hidden", "creator")
+TIER_ACCESS = {"starting": "open", "locked": "locked", "hidden": "hidden", "creator": "creator-only"}
 
 TS_WINDOW_MS = 600_000          # signed ts of a POST must be within 10 min of the node clock
 DAY_MS = 86_400_000
@@ -215,11 +220,13 @@ def _stats(v, name: str) -> dict:
     return v
 
 
+_TIER = {"tier": lambda v, n: _enum(v, n, TIERS),
+         "progression": lambda v, n: _int(v, n, 0, 10)}   # unlock order: Frontier 1, Cube 2, Wild 3, Amalgam 4
 ATTRS = {
-    "lore": {"era": lambda v, n: _text(v, n, 40, 1), "canon": _bool},
-    "place": {"region": lambda v, n: _text(v, n, 60, 1), "biome": _tag,
+    "lore": {"era": lambda v, n: _text(v, n, 40, 1), "canon": _bool, **_TIER},
+    "place": {"region": lambda v, n: _text(v, n, 60, 1), "biome": _tag, **_TIER,
               "coords": lambda v, n: _list(v, n, 2, lambda x, m: _int(x, m, -1_000_000, 1_000_000), unique=False)},
-    "npc": {"persona": _tag, "archetype": _tag, "traits": lambda v, n: _list(v, n, 8, _tag),
+    "npc": {"persona": _tag, "archetype": _tag, "traits": lambda v, n: _list(v, n, 8, _tag), **_TIER,
             "difficulty": lambda v, n: _int(v, n, 1, 10), "home": _slug, "trait_hash": _sha,
             "layers": lambda v, n: _list(v, n, 8, _layer), "stats": _stats,
             "seed": lambda v, n: _int(v, n, 0, 2 ** 53)},
@@ -763,6 +770,17 @@ def world_root(state: dict, upto_ts: int = None) -> tuple:
     return sha256_hex(canonical(heads)), len(heads)
 
 
+def entry_access(payload: dict) -> str:
+    """open / locked / hidden / creator-only, from attrs.tier (absent = open, legacy entries)."""
+    return TIER_ACCESS.get((payload.get("attrs") or {}).get("tier"), "open")
+
+
+def _tier_listed(payload: dict, include_hidden: bool) -> bool:
+    """Hidden and creator-only tiers are not listed/searched by default; include_hidden=1 opts in
+    (same switch as flag-hidden entries). Locked entries ARE listed, annotated access=locked."""
+    return include_hidden or entry_access(payload) not in ("hidden", "creator-only")
+
+
 def signal_view(state: dict, target: str) -> dict:
     st = state["signals"].get(target)
     if not st:
@@ -850,7 +868,8 @@ def _doc_tokens(p: dict) -> list:
 def retrieve(state: dict, query: str, kind: str = None, limit: int = 8, include_hidden: bool = False) -> list:
     """[(score, entry id)] best first. Cosine similarity of TF-IDF vectors; deterministic ties by id."""
     docs = {k: _doc_tokens(r["payload"]) for k, r in state["entries"].items()
-            if (include_hidden or k not in state["hidden"]) and (kind is None or r["kind"] == kind)}
+            if (include_hidden or k not in state["hidden"]) and _tier_listed(r["payload"], include_hidden)
+            and (kind is None or r["kind"] == kind)}
     q = tokens(query)
     if not docs or not q:
         return []
@@ -1402,6 +1421,7 @@ def entry_view(st: dict, eid_: str, full: bool = False) -> dict:
     v = {"id": eid_, "kind": p["kind"], "title": p["title"], "summary": p["summary"], "tags": p.get("tags", []),
          "version": rec["version"], "event_id": rec["event_id"], "parent": rec["parent"], "author": rec["author"],
          "ts": rec["ts"], "feed_injectable": False, "hidden": st["hidden"].get(eid_),
+         "attrs": p.get("attrs", {}), "access": entry_access(p),
          "flags": len(st["flag_counts"].get(rec["event_id"], set())), "signals": signal_view(st, eid_)}
     if full:
         v["entry"] = p
@@ -1486,7 +1506,8 @@ def get_world(ctx, query: str) -> tuple:
         items = [dict(entry_view(st, k), score=score) for score, k in ids[:limit]]
         return dict(base, query=text, count=len(items), has_more=len(ids) > limit, entries=items), 200
     ids = [k for k, r in st["entries"].items() if (kind is None or r["kind"] == kind)
-           and (include_hidden or k not in st["hidden"]) and (not tag or tag in r["payload"].get("tags", []))]
+           and (include_hidden or k not in st["hidden"]) and _tier_listed(r["payload"], include_hidden)
+           and (not tag or tag in r["payload"].get("tags", []))]
     ids.sort(key=lambda k: (-st["entries"][k]["ts"], k))
     return dict(base, count=min(limit, len(ids)), has_more=len(ids) > limit,
                 entries=[entry_view(st, k) for k in ids[:limit]]), 200

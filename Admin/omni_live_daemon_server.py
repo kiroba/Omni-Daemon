@@ -5090,6 +5090,7 @@ OMNIMIND_OWNERS = _omnimind_owners()
 # with "import omni_..."; the import below is lazy (indented), so this string names it for the APK:
 _OMNIMIND_PACKAGING_HINT = """
 import omni_omnimind
+import omni_plaza_seed
 """
 _OMNIMIND_MODULE = None
 _OMNIMIND_CACHE = {"key": None, "events": []}
@@ -5143,6 +5144,7 @@ class _OmniMindCtx:
     max_per_pass = _omnimind_int_env("OMNI_OMNIMIND_MAX_PER_PASS", 5, 1, 100)
     checkpoint_every = _omnimind_int_env("OMNI_OMNIMIND_CHECKPOINT_EVERY", 25, 1, 100000)
     cas_dir = os.environ.get("OMNI_OMNIMIND_CAS_DIR", "").strip() or str(Path.home() / ".omni" / "omnimind" / "cas")
+    plaza_seed = os.environ.get("OMNI_PLAZA_SEED", "").strip() != "0"   # hybrid seeding auto half; =0 opts out
 
     @staticmethod
     def events():
@@ -5174,8 +5176,25 @@ class _OmniMindCtx:
 OMNIMIND_CTX = _OmniMindCtx()
 
 
+def _omnimind_maybe_plaza_seed():
+    """Hybrid seeding, auto half: first world read of an empty world stores the signed Plaza canon
+    bundle once (Admin/omni_plaza_seed.py). Non-empty worlds are never touched; OMNI_PLAZA_SEED=0
+    opts out. A seed failure never breaks the read."""
+    if not OMNIMIND_CTX.plaza_seed:
+        return
+    try:
+        import omni_plaza_seed
+        omni_plaza_seed.seed_if_empty(OMNIMIND_CTX)
+    except Exception as e:
+        sys.stderr.write(f"[!] Plaza seed skipped: {type(e).__name__}: {e}\n")
+
+
 def _omnimind_get(path):
-    return lambda h, q: omnimind_module().GET_ROUTES[path](OMNIMIND_CTX, q)
+    def handle(h, q):
+        if path == "/api/omnimind/world":
+            _omnimind_maybe_plaza_seed()
+        return omnimind_module().GET_ROUTES[path](OMNIMIND_CTX, q)
+    return handle
 
 
 def _omnimind_post(path):
