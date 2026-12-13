@@ -684,6 +684,10 @@ class NodeCore:
 
             enc_ok = on and "encounters" in ((h or {}).get("features") or [])
             enc = self.enc if enc_ok else None
+            # v8.35.0: on a phone whose daemon takes Bluetooth sightings, the hint says Bluetooth too, and
+            # "ble" tells the shell to advertise/scan the rotating id while encounters are on.
+            enc_ble = enc_ok and p["platform"] == "android" and "ble_encounters" in ((h or {}).get("features") or [])
+            enc_hint = W.ENC_HINT_BLE if enc_ble else W.ENC_HINT
             if not on:
                 e_text, e_color = W.ENC_NETWORK_OFF, W.TEXT_3
             elif h is not None and not enc_ok:
@@ -764,7 +768,8 @@ class NodeCore:
                                 "payload": offer.get("payload", ""), "howto": W.PAIR_CODE_HOWTO,
                                 "warning": W.PAIR_TEXT_WARNING},
                             "paired": paired, "none": W.PAIR_NONE},
-                "encounters": {"title": W.ENC_TITLE, "hint": W.ENC_HINT, "available": bool(enc_ok),
+                "encounters": {"title": W.ENC_TITLE, "hint": enc_hint, "available": bool(enc_ok),
+                               "ble": bool(enc_ble),
                                "switch": W.ENC_SWITCH, "on": bool((enc or {}).get("enabled")),
                                "name": (enc or {}).get("display_name") or "", "name_button": W.ENC_NAME,
                                "line": e_text, "color": e_color, "items": met, "none": W.ENC_NONE,

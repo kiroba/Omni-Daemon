@@ -13,6 +13,9 @@ App → local Omni daemon → other daemons.
 {"host": "fe80::1%aware_data0", "port": 5005, "transport": "wifi_aware", "node_hash": "ab12..."}
 ```
 - `transport`: `ble`, `wifi_aware`, `lan` or `manual`
+- `rpa` (v8.36.0, `wifi_aware` only): the peer's Aware token from its publish. The daemon resolves it
+  against paired keys and fills `node_hash` itself; an unresolvable token is refused (403). Phones no
+  longer put a node key in the Aware publish (BLE_DISCOVERY.md, "Wi-Fi Aware publish").
 - `host`: IPv4, IPv6 (scope id allowed) or a hostname. IPv6 literals are bracketed in URLs automatically.
 - A peer is kept for 120 s. Re-post to keep it, and at most 64 are kept.
 - Answers `{"status":"OK","new":true,...}`. A new peer starts a catch-up run immediately.
