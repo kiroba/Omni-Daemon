@@ -7010,7 +7010,7 @@ class ContinuityIPCHandler(BaseHTTPRequestHandler):
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1")
+        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") if self.headers.get("Origin") in ("http://127.0.0.1", "https://muse.ai") else "http://127.0.0.1")
         # Private Network Access: a simple (non-preflighted) read of this loopback daemon is
         # only usable by a hosted https page when the answer carries this header too.
         self.send_header("Access-Control-Allow-Private-Network", "true")
