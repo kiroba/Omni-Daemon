@@ -174,6 +174,7 @@ import collections
 import ipaddress
 import threading
 import socket
+import socketserver
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -181,7 +182,7 @@ import http.client
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.36.1"
+VERSION = "8.36.2"
 # v8.28.0: optional features this node serves, listed in GET :9100/api/v1/telemetry/node-health "features"
 # so an app can probe one without trial requests. Older nodes have no "features" key (treat as []).
 NODE_FEATURES = []
@@ -458,7 +459,12 @@ class OmniHTTPServer(ThreadingHTTPServer):
     def server_bind(self):
         if IS_WINDOWS and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # v8.36.2: http.server.HTTPServer.server_bind also calls socket.getfqdn(host), a reverse-DNS
+        # lookup that can hang for many seconds on macOS (0.0.0.0 / ::), so the daemon never reached
+        # serve_forever. Nothing reads server_name, so bind like TCPServer and skip the lookup.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = self.server_address[1]
 
 class OmniHTTPServer6(OmniHTTPServer):
     """IPv6-only listener (v8.18.0) next to the IPv4 one, so peers on a Wi-Fi Aware data path
