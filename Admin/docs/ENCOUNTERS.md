@@ -106,6 +106,24 @@ the handshake.
   encounters are turned off. Neither advert carries a stable identifier.
 - Not yet run on real phones (see the Omni-Node-Daemon PR).
 
+## Paired phones met over Bluetooth (daemon v8.36.3)
+
+Encounters above are strangers. Two phones that are **paired** (QR or code) go quiet once paired (auto quiet
+mode: no open beacons), so the stranger handshake never runs between them. They meet through the GATT
+introduction instead (BLE_DISCOVERY.md): after a mutual pairing proof each side hands the other its signed
+introduction, which lands in the BLE met store (`~/.omni/ble_met.json`).
+
+- `GET /api/encounters` adds `introduced: [{id, display_name, via: "bluetooth", paired, first_met, last_met}]`
+  (ms; 16-hex `id`, never the node key), `introduced_count`, `paired` (number of pairings) and `quiet`.
+  Feature `encounters_introduced`. The name is the one the peer introduced itself with, else the pairing name.
+- The shared Omni Node core lists these under "People you met" next to stranger cards. With pairings but no
+  completed introduction the empty text says what still has to happen (`ENC_NONE_PAIRED`); while encounters
+  are on in quiet mode the status line adds `ENC_QUIET_NOTE`. A pairing alone is never listed as a meeting.
+- `DELETE /api/encounters/<id>` forgets either kind; `DELETE /api/encounters` forgets both.
+- Fixed with it: the last client answer of `POST /api/ble/intro` was `done: true, close: true`. Omni Node
+  reads `close` as a refusal, so it dropped M5 and logged `client_refused (http_200)` (Dec 27 field test):
+  the server phone never got the client's introduction. It is now `done: true, close: false`.
+
 ## Swarm healing
 
 After every successful handshake (a new meeting, a rotated id, or a known peer coming back after a gap) the

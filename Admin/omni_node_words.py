@@ -193,6 +193,11 @@ ENC_NAME_EXAMPLE = "Kiro"
 ENC_NAME_FIRST = "Set a display name first."
 ENC_NAME_SAVED = "Display name saved."
 ENC_NONE = "Nobody met yet."
+# v8.36.3: paired phones that meet in person show up here once their Bluetooth introduction completes. A QR
+# or code pairing alone is not a meeting, so this says what still has to happen instead of faking an entry.
+ENC_NONE_PAIRED = ("Nobody met yet. A paired phone shows here once you meet in person: keep both phones "
+                   "close with Bluetooth on and Omni Node open.")
+ENC_QUIET_NOTE = "Quiet mode is on, so only paired phones you meet over Bluetooth show here."
 ENC_FORGET = "Forget"
 ENC_FORGET_ALL = "Forget everyone"
 ENC_FORGET_ALL_CONFIRM = "Forget everyone you've met? If you meet them again while this is on, they come back."
@@ -201,16 +206,41 @@ ENC_NEEDS_UPDATE = "This node is too old for encounters (needs daemon v8.29.0 or
 ENC_NETWORK_OFF = "Turn on the network to meet people."
 
 
+def _met_total(enc: dict) -> int:
+    """Strangers met (encounter cards) + paired people met over Bluetooth (v8.36.3 "introduced")."""
+    try:
+        return int(enc.get("count") or 0) + int(enc.get("introduced_count") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _met_who(n: int) -> str:
+    return "Nobody met yet" if n == 0 else f"{n} {'person' if n == 1 else 'people'} met"
+
+
 def enc_status(enc: dict | None) -> tuple[str, str]:
     """(text, colour) under the switch, from GET /api/encounters."""
     if not enc:
         return "Checking...", TEXT_3
+    n = _met_total(enc)
     if not enc.get("enabled"):
-        return "Off. Your name stays on this device.", TEXT_3
-    n = int(enc.get("count") or 0)
+        off = "Off. Your name stays on this device."
+        # v8.36.3: Bluetooth introductions between paired phones count even with the switch off.
+        return (off if not int(enc.get("introduced_count") or 0) else f"{off}  ·  {_met_who(n)}"), TEXT_3
     name = enc.get("display_name") or ""
-    who = "Nobody met yet" if n == 0 else f"{n} {'person' if n == 1 else 'people'} met"
-    return f"On as {name}  ·  {who}", GREEN
+    return f"On as {name}  ·  {_met_who(n)}", GREEN
+
+
+def enc_none(enc: dict | None) -> str:
+    """The empty-list words: honest about why nobody shows (paired but no Bluetooth meeting yet)."""
+    if enc and int(enc.get("paired") or 0) > 0:
+        return ENC_NONE_PAIRED
+    return ENC_NONE
+
+
+def introduced_line(e: dict, now_ms: int) -> str:
+    """One paired person met over Bluetooth (v8.36.3)."""
+    return f"{e.get('display_name') or 'Paired phone'}  ·  met over Bluetooth  ·  last {_ago(e.get('last_met', 0), now_ms)}"
 
 
 def _ago(ms: int, now_ms: int) -> str:

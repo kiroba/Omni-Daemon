@@ -183,6 +183,35 @@ class OneStateEveryPlatform(unittest.TestCase):
         self.assertEqual(a["connect"]["hint"], W.CONNECT_APPS_HINT_PHONE)
         self.assertEqual(d["connect"]["hint"], W.CONNECT_APPS_HINT_DESKTOP)
 
+    def test_people_you_met_lists_paired_bluetooth_meets(self):
+        """v8.36.3: the section read only stranger cards, so a paired phone met over Bluetooth stayed
+        "Nobody met yet" (Dec 27 Verde + Samsung). It now lists BLE introductions and says honestly why
+        the list is empty when nothing has completed yet."""
+        h = dict(HEALTH, features=["encounters", "encounters_introduced"])
+        now = int(time.time() * 1000)
+        with _Home() as home:
+            core = offline_core(ANDROID, home, h)
+            core.enc = {"enabled": False, "display_name": "", "count": 0, "encounters": [],
+                        "introduced": [], "introduced_count": 0, "paired": 1, "quiet": True}
+            en = core.ui_state()["encounters"]
+            self.assertEqual(en["items"], [])
+            self.assertEqual(en["none"], W.ENC_NONE_PAIRED)         # paired, not met yet: says what to do
+            self.assertEqual(en["line"], "Off. Your name stays on this device.")
+            core.enc = dict(core.enc, introduced=[{"id": "ab" * 8, "display_name": "Samsung", "via": "bluetooth",
+                                                   "paired": True, "first_met": now, "last_met": now}],
+                            introduced_count=1)
+            en = core.ui_state()["encounters"]
+            self.assertEqual([i["id"] for i in en["items"]], ["ab" * 8])
+            self.assertEqual(en["items"][0]["line"], "Samsung  ·  met over Bluetooth  ·  last just now")
+            self.assertIn("1 person met", en["line"])
+            core.enc = dict(core.enc, enabled=True, display_name="Kiro")
+            en = core.ui_state()["encounters"]
+            self.assertEqual(en["line"], "On as Kiro  ·  1 person met\n" + W.ENC_QUIET_NOTE)
+            # an older daemon (no "introduced") keeps the old words
+            core.enc = {"enabled": True, "display_name": "Kiro", "count": 0, "encounters": []}
+            en = core.ui_state()["encounters"]
+            self.assertEqual((en["none"], en["line"]), (W.ENC_NONE, "On as Kiro  ·  Nobody met yet"))
+
     def test_off_and_starting(self):
         with _Home() as home:
             core = offline_core(ANDROID, home)
