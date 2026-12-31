@@ -182,7 +182,7 @@ import http.client
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.36.2"
+VERSION = "8.36.3"
 # v8.28.0: optional features this node serves, listed in GET :9100/api/v1/telemetry/node-health "features"
 # so an app can probe one without trial requests. Older nodes have no "features" key (treat as []).
 NODE_FEATURES = []
@@ -4382,8 +4382,12 @@ def ble_intro_step(data) -> tuple:
     if r.get("done"):
         met = _intro_hand_in(r["peer"], r["payload"])
         TELEMETRY.inc("ble_intro_completed" if met else "ble_intro_payload_refused")
+    # v8.36.3: a finished exchange is done=true, close=false. close=true means "refused: drop the link and
+    # send nothing" (the contract above, and how Omni Node reads it), so the 8.36.0-8.36.2 answer
+    # close=done made the client's radio throw away M5 and log client_refused (http_200): the server
+    # phone never got the client's introduction, and the client's own "met" was never counted.
     return {"status": "OK", "sid": sid, "msg": r["reply"].hex(), "done": bool(r.get("done")),
-            "close": bool(r.get("done")), "met": met}, 200
+            "close": False, "met": met}, 200
 
 
 def aware_token() -> dict:
@@ -6787,14 +6791,33 @@ def answer_encounter(data, ip: str) -> tuple:
     return resp, 200
 
 
+def introduced_list() -> list:
+    """v8.36.3: people met in person over a completed Bluetooth introduction (BLE_MET: signature-verified,
+    and since v8.36.0 only after a mutual pairing proof). A QR/code pairing alone is not a meeting and is
+    not listed. Name: the one they introduced themselves with, else the pairing's name."""
+    names = {e["pubkey"]: e.get("name") or "" for e in STATE.paired.entries()}
+    out = []
+    for r in BLE_MET.view():
+        out.append({"id": r["id"], "display_name": r["name"] or names.get(r["node_id"], ""),
+                    "via": "bluetooth", "paired": r["node_id"] in names,
+                    "first_met": int(float(r["first_met"] or 0) * 1000),
+                    "last_met": int(float(r["last_met"] or 0) * 1000)})
+    return out
+
+
 def encounters_list() -> dict:
     with ENCOUNTERS.lock:
         heal = dict(ENCOUNTERS.heal)
         hs = dict(ENCOUNTERS.handshakes)
     items = ENCOUNTERS.view()
+    intro = introduced_list()
     return {"status": "OK", "enabled": ENCOUNTERS.enabled, "display_name": ENCOUNTERS.display_name,
             "count": len(items), "encounters": items, "handshakes": hs, "healing": heal,
-            "ble": BLE_ENC.view()}      # v8.35.0: Bluetooth sightings (counts only)
+            "ble": BLE_ENC.view(),      # v8.35.0: Bluetooth sightings (counts only)
+            # v8.36.3: the "People you met" surface also lists paired people met over Bluetooth, and says
+            # honestly why the stranger list can stay empty (no open beacons while quiet mode is active).
+            "introduced": intro, "introduced_count": len(intro),
+            "paired": len(STATE.paired), "quiet": quiet_active()}
 
 
 # === BLE encounters (v8.35.0) ====================================================================
@@ -6992,6 +7015,7 @@ NODE_FEATURES.append("ble_discovery")
 NODE_FEATURES.append("ble_encounters")
 NODE_FEATURES.append("ble_rpa")          # v8.35.0: 0xFFA0 carries a resolvable rotating token, never key bytes
 NODE_FEATURES.append("ble_intro_v3")     # v8.36.0: GATT introduction only after mutual pairing proof (encrypted)
+NODE_FEATURES.append("encounters_introduced")   # v8.36.3: GET /api/encounters lists people met over Bluetooth
 NODE_FEATURES.append("aware_rpa")        # v8.36.0: Wi-Fi Aware publish carries a resolvable token, never the key
 NODE_FEATURES.append("aware_psk")        # v8.36.1: per-pairing, per-session Wi-Fi Aware passphrase (no shared one)
 # === end encounters ==============================================================================
@@ -7386,14 +7410,14 @@ class ContinuityIPCHandler(BaseHTTPRequestHandler):
             _deny(self, 403, "loopback only")
             return
         if path == "/api/encounters":
-            self._send_json(200, {"status": "OK", "forgotten": ENCOUNTERS.forget()})
+            self._send_json(200, {"status": "OK", "forgotten": ENCOUNTERS.forget() + BLE_MET.forget()})
             return
         if path.startswith("/api/encounters/"):
             rid = path[len("/api/encounters/"):]
             if not _ENC_RECORD_ID_RE.fullmatch(rid):
                 self._send_json(400, {"status": "ERROR", "message": "id must be 16 hex characters"})
                 return
-            n = ENCOUNTERS.forget(rid)
+            n = ENCOUNTERS.forget(rid) or BLE_MET.forget(rid)     # v8.36.3: met-over-Bluetooth records too
             self._send_json(200 if n else 404, {"status": "OK", "forgotten": n} if n else
                             {"status": "ERROR", "message": "no such encounter"})
             return

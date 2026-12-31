@@ -651,6 +651,33 @@ class BleMetStore:
         with self._lock:
             return len(self._met)
 
+    @staticmethod
+    def record_id(node_id: str) -> str:
+        """16-hex id for a met record, the same shape as an encounter record id (never the node key)."""
+        return hashlib.sha256(b"omni-ble-met-id\n" + str(node_id).lower().encode("ascii")).hexdigest()[:16]
+
+    def view(self) -> list:
+        """Every met record, freshest first: [{id, node_id, name, first_met, last_met}] (seconds)."""
+        with self._lock:
+            items = sorted(self._met.values(), key=lambda r: -r.get("last_met", 0))
+            return [{"id": self.record_id(r["node_id"]), "node_id": r["node_id"], "name": r.get("name") or "",
+                     "first_met": r.get("first_met", 0), "last_met": r.get("last_met", 0)} for r in items]
+
+    def forget(self, rid: str = None) -> int:
+        """Forget one record by its record_id, or every record (rid None). Returns how many went."""
+        with self._lock:
+            if rid is None:
+                n = len(self._met)
+                self._met.clear()
+            else:
+                gone = [k for k in self._met if self.record_id(k) == rid]
+                for k in gone:
+                    del self._met[k]
+                n = len(gone)
+            if n:
+                self._save_locked()
+            return n
+
     def dial_targets(self, now: float = None, window_s: float = MET_DIAL_WINDOW_S) -> list:
         """[(host, port, node_id)] from meetings inside the dial window."""
         now = time.time() if now is None else now

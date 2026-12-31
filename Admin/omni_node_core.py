@@ -696,8 +696,19 @@ class NodeCore:
                 e_text, e_color = W.enc_status(enc)
             now_ms = int(time.time() * 1000)
             met = [{"id": x.get("id", ""), "name": x.get("display_name") or "", "line": W.encounter_line(x, now_ms),
-                    "color": W.TEXT_2, "confirm": W.encounter_forget_confirm(x.get("display_name") or "them")}
+                    "color": W.TEXT_2, "confirm": W.encounter_forget_confirm(x.get("display_name") or "them"),
+                    "last_met": int(x.get("last_met") or 0)}
                    for x in ((enc or {}).get("encounters") or [])]
+            # v8.36.3: paired people met in person over a completed Bluetooth introduction. Before this the
+            # section read only the stranger cards, which never fill between paired phones (quiet mode has no
+            # open beacons), so a meeting that happened showed as "Nobody met yet".
+            met += [{"id": x.get("id", ""), "name": x.get("display_name") or "", "line": W.introduced_line(x, now_ms),
+                     "color": W.TEXT_2, "confirm": W.encounter_forget_confirm(x.get("display_name") or "them"),
+                     "last_met": int(x.get("last_met") or 0)}
+                    for x in ((enc or {}).get("introduced") or [])]
+            met.sort(key=lambda m: -m["last_met"])
+            if enc and enc.get("enabled") and enc.get("quiet") and enc_ok:
+                e_text = e_text + "\n" + W.ENC_QUIET_NOTE
 
             upd = s.get("update") or {}
             if self.update_busy:
@@ -772,7 +783,7 @@ class NodeCore:
                                "ble": bool(enc_ble),
                                "switch": W.ENC_SWITCH, "on": bool((enc or {}).get("enabled")),
                                "name": (enc or {}).get("display_name") or "", "name_button": W.ENC_NAME,
-                               "line": e_text, "color": e_color, "items": met, "none": W.ENC_NONE,
+                               "line": e_text, "color": e_color, "items": met, "none": W.enc_none(enc),
                                "forget_all": W.ENC_FORGET_ALL if met else ""},
                 "update": {"title": W.UPDATE_TITLE, "button": W.UPDATE_CHECK, "line": u_text, "color": u_color,
                            "url": upd.get("url", "") if upd.get("newer") else "", "get": W.UPDATE_GET,

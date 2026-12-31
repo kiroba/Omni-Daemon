@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,7 +23,7 @@ sys.path.insert(0, str(ROOT / "Admin"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import omni_ble_discovery_engine as ble  # noqa: E402
-from test_telemetry_summary import Daemon, _http  # noqa: E402
+from test_telemetry_summary import Daemon, _OPENER, _http  # noqa: E402
 from test_ble_met import hello_bytes, make_peer  # noqa: E402
 
 MESH_KEY = bytes(range(32, 64))
@@ -244,6 +245,47 @@ class IntroDaemonTests(unittest.TestCase):
         self.assertEqual(code, 200, r)
         m1 = bytes.fromhex(r["msg"])
         self.assertEqual((m1[0], m1[1], len(m1)), (V, ble.M_HELLO, 2 + ble.INTRO_NONCE_BYTES))
+
+    def test_daemon_client_finishes_with_m5_and_registers_the_meet(self):
+        """v8.36.3 regression (Dec 27 field test: Verde's line ended client_refused (http_200)): the daemon's
+        last client answer is done=true, close=false and carries M5. Omni Node reads close=true as a refusal
+        and drops the message, so with close=done the server phone never got the client's introduction."""
+        tok = ble.build_rpa_frame([ble.rpa_key(MESH_KEY)], self.peer, ble.rpa_period()).hex()
+        code, r1, _ = self.step({"role": "client", "token": tok,
+                                 "endpoints": [{"host": "192.0.2.6", "port": 5005}]})
+        self.assertEqual(code, 200, r1)
+        srv = ble.BleIntro()
+        cands = [(self.d.node_id, self.k)]
+        r2 = srv.server_step(None, bytes.fromhex(r1["msg"]), cands, lambda _p: self.my_intro())
+        code, r3, _ = self.step({"role": "client", "sid": r1["sid"], "msg": r2["reply"].hex()})
+        self.assertEqual((code, r3["close"], r3["done"]), (200, False, False), r3)
+        r4 = srv.server_step(r2["sid"], bytes.fromhex(r3["msg"]), cands, lambda _p: self.my_intro())
+        code, r5, _ = self.step({"role": "client", "sid": r1["sid"], "msg": r4["reply"].hex()})
+        self.assertEqual(code, 200, r5)
+        self.assertTrue(r5["done"] and r5["met"], r5)
+        self.assertFalse(r5["close"], r5)                 # finished, not refused
+        self.assertNotIn("reason", r5)
+        self.assertTrue(r5["msg"], r5)                    # M5 still has to reach the server phone
+        r6 = srv.server_step(r2["sid"], bytes.fromhex(r5["msg"]), cands, lambda _p: self.my_intro())
+        self.assertTrue(r6["done"], r6)
+        self.assertEqual(json.loads(r6["payload"])["h"], self.d.node_id)     # server got our introduction
+        # the meet is on the "People you met" surface source, under the pairing's name or the introduced one
+        code, enc, _ = _http(f"{self.d.ipc}/api/encounters")
+        self.assertEqual(code, 200, enc)
+        mine = [e for e in enc["introduced"] if e["paired"]]
+        self.assertEqual(len(mine), 1, enc)
+        self.assertEqual(mine[0]["display_name"], "Peer")
+        self.assertEqual(mine[0]["via"], "bluetooth")
+        self.assertEqual(enc["introduced_count"], len(enc["introduced"]))
+        self.assertEqual(enc["paired"], 1)
+        self.assertTrue(enc["quiet"])                    # auto quiet once paired: no stranger encounters
+        self.assertFalse(_leaks(json.dumps(enc["introduced"]).encode(), self.peer))   # no node key on the list
+        # forgetting it uses the existing encounters route
+        req = urllib.request.Request(f"{self.d.ipc}/api/encounters/{mine[0]['id']}", method="DELETE")
+        with _OPENER.open(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+        code, enc, _ = _http(f"{self.d.ipc}/api/encounters")
+        self.assertEqual(enc["introduced_count"], 0, enc)
 
     def test_old_plain_introduction_endpoint_is_gone_and_old_version_closed(self):
         code, _, _ = _http(f"{self.d.ipc}/api/ble/introduction")
