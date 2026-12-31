@@ -7,7 +7,8 @@ RFC1918-only broadcast targets, the per-IP gate, QR payloads, the paired-devices
 Real daemons on loopback (each with its own HOME, so its own node key and paired-devices file):
   - pairing by code (happy path): both sides list each other, quiet mode turns on, file is owner-only
   - a wrong code: "didn't match" with attempts left, then the offer locks; the right code is refused after
-  - pairing by QR payload, and a payload whose key doesn't match the device that answers
+  - pairing by QR payload (invitation v2, no mesh key in it), and a payload whose key doesn't match the
+    device that answers
   - a paired peer syncing: an event posted on one node reaches the other through the signed session
   - a stranger on :5005 gets silence: the connection closes with zero bytes (no status, banner, id)
   - a captured session header replayed gets silence; a real session request is answered
@@ -224,11 +225,13 @@ class Gate(unittest.TestCase):
 
 class PayloadAndStore(unittest.TestCase):
     def test_payload_roundtrip_and_damage(self):
-        mk = os.urandom(32)
-        p = qm.offer_payload("c" * 64, mk, "012345", ["192.168.1.4:5005", "100.70.1.2:5005"], "Kiro PC")
+        s = os.urandom(16)
+        p = qm.offer_payload("c" * 64, s, "012345", ["192.168.1.4:5005", "100.70.1.2:5005"], "Kiro PC")
         self.assertTrue(p.startswith("omni://pair?p="))
         d = qm.parse_payload(p)
-        self.assertEqual((d["pubkey"], d["mesh_key"], d["code"], d["name"]), ("c" * 64, mk, "012345", "Kiro PC"))
+        self.assertEqual((d["v"], d["pubkey"], d["offer_secret"], d["code"], d["name"]),
+                         (2, "c" * 64, s, "012345", "Kiro PC"))
+        self.assertIsNone(d["mesh_key"])                     # invitation v2: no mesh key in the QR
         self.assertEqual(d["addrs"], [("192.168.1.4", 5005), ("100.70.1.2", 5005)])
         self.assertEqual(qm.parse_payload(p[len("omni://pair?p="):])["code"], "012345")   # pasted without prefix
         for bad in ("", "omni://pair?p=xx", "hello"):
@@ -396,7 +399,7 @@ class WrongCodeLockout(unittest.TestCase):
         off = self.a.offer()
         # A payload naming a different device key must not pair, even with the right code and mesh key.
         d = qm.parse_payload(off["payload"])
-        forged = qm.offer_payload("e" * 64, d["mesh_key"], d["code"], [], "fake")
+        forged = qm.offer_payload("e" * 64, d["offer_secret"], d["code"], [], "fake")
         code, body = self.b.accept(payload=forged, host="127.0.0.1", port=self.a.p2p)
         self.assertNotEqual(code, 200, body)
         off = self.a.offer()
@@ -404,7 +407,10 @@ class WrongCodeLockout(unittest.TestCase):
         self.assertEqual(code, 200, body)
         self.assertEqual(body["peer"]["pubkey"], self.a.node_id)
         self.assertEqual(self.a.store()["peers"][0]["mesh_key"], self.b.store()["peers"][0]["mesh_key"])
-        self.assertEqual(qm.unb64u(self.b.store()["peers"][0]["mesh_key"]), qm.parse_payload(off["payload"])["mesh_key"])
+        # v8.37.0: the mesh key both sides now hold appears nowhere in the QR text.
+        mk = qm.unb64u(self.b.store()["peers"][0]["mesh_key"])
+        self.assertNotIn("mk", json.loads(qm.unb64u(off["payload"][len(qm.QR_SCHEME):])))
+        self.assertNotIn(qm.b64u(mk), off["payload"])
         # Remove on both sides: back to the open, pre-8.24 behaviour.
         self.assertEqual(self.a.post("/api/pair/remove", {"pubkey": self.b.node_id})[0], 200)
         self.assertEqual(self.b.post("/api/pair/remove", {"pubkey": self.a.node_id})[0], 200)
