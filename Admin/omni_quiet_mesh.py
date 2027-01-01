@@ -7,11 +7,13 @@ desktop or under Chaquopy on Android.
 Pieces:
   * PairedStore     paired devices: pubkey, per-pair 32-byte mesh key, name, last address. JSON file,
                     owner-only (0600 / icacls), under the node's data dir (~/.omni/paired_peers.json).
-  * PairOffer       a short-lived pairing offer: 6-digit code + QR payload (node pubkey, mesh key,
-                    addresses). Few attempts, short expiry.
+  * PairOffer       a short-lived pairing offer: 6-digit code + QR payload (node pubkey, a one-time
+                    offer secret, code, addresses). Few attempts, short expiry, single use.
   * pairing crypto  X25519 exchange authenticated with a key derived from the code (PBKDF2, 200k
-                    rounds) or, for a scanned QR, from the 32-byte mesh key in it. Not a PAKE: see
-                    Admin/docs/QUIET_MESH.md for what that means.
+                    rounds) or, for a scanned QR, from the one-time 16-byte offer secret in it. The
+                    mesh key is never in the QR (invitation v2, daemon v8.37.0): it is generated on the
+                    offering node and only ever travels AES-GCM-sealed inside the authenticated exchange.
+                    Not a PAKE: see Admin/docs/QUIET_MESH.md for what that means.
   * quiet beacons   48 bytes: nonce(16) || HMAC-SHA256(beacon key, epoch || nonce). No ids in the clear.
   * auth crypto     the signed challenge-response a peer completes before any /p2p data.
   * IPGate          per-IP token bucket + temporary block after repeated failures.
@@ -57,6 +59,9 @@ NAME_MAX = 40
 PAIR_DOMAIN = b"omni-pair-v1"
 AUTH_DOMAIN = b"omni-auth-v1"
 QR_SCHEME = "omni://pair?p="
+PAYLOAD_V = 2                 # v8.37.0 invitation v2: no mesh key in the QR (v1 carried "mk")
+OFFER_SECRET_LEN = 16         # one-time per-offer secret in a v2 QR; authenticates the exchange only
+PAIR_MODES = ("code", "qr", "qr2")   # "qr" = v1 payload (mk-keyed), kept so v1 QRs still scan
 
 
 def parse_mode(value=None) -> str:
@@ -290,7 +295,8 @@ def public_view(entry: dict, online: bool = False) -> dict:
 class PairOffer:
     def __init__(self, ttl_s: float = OFFER_TTL_DEFAULT):
         self.code = f"{secrets.randbelow(10 ** 6):06d}"
-        self.mesh_key = secrets.token_bytes(32)
+        self.mesh_key = secrets.token_bytes(32)          # never leaves this node except sealed in step 2
+        self.qr_secret = secrets.token_bytes(OFFER_SECRET_LEN)   # v2 QR only; dies with the offer
         self.salt = secrets.token_bytes(16)
         self.created = time.time()
         self.expires = self.created + float(ttl_s)
@@ -311,6 +317,8 @@ class PairOffer:
         return max(0, PAIR_MAX_ATTEMPTS - self.attempts)
 
     def secret(self, mode: str) -> bytes:
+        if mode == "qr2":
+            return pair_secret("qr2", self.salt, self.code, offer_secret=self.qr_secret)
         if mode == "qr":
             return pair_secret("qr", self.salt, self.code, self.mesh_key)
         if self._code_key is None:
@@ -318,9 +326,17 @@ class PairOffer:
         return self._code_key
 
 
-def offer_payload(pubkey: str, mesh_key: bytes, code: str, addrs: list, name: str) -> str:
-    """The QR text: omni://pair?p=<base64url JSON>. Contains the secret mesh key: show it, never log it."""
-    body = {"v": 1, "pk": pubkey, "mk": b64u(mesh_key), "c": code, "a": list(addrs)[:6], "n": clean_name(name)}
+def offer_payload(pubkey: str, offer_secret: bytes, code: str, addrs: list, name: str) -> str:
+    """The QR text (invitation v2): omni://pair?p=<base64url JSON> {"v": 2, "pk", "s", "c", "a", "n"}.
+
+    No mesh key: the mesh key is made on this node and handed over only sealed inside the authenticated
+    exchange. "s" is a one-time 16-byte offer secret that keys the exchange the way "mk" did in v1, so a
+    scanned QR still can't be brute-forced offline; it is worth nothing once the offer is used, locked or
+    expired. Still show the QR only on screen and never log it (the code is in it)."""
+    if not isinstance(offer_secret, (bytes, bytearray)) or len(offer_secret) != OFFER_SECRET_LEN:
+        raise ValueError("offer secret must be 16 bytes")
+    body = {"v": PAYLOAD_V, "pk": pubkey, "s": b64u(bytes(offer_secret)), "c": code, "a": list(addrs)[:6],
+            "n": clean_name(name)}
     return QR_SCHEME + b64u(json.dumps(body, separators=(",", ":")).encode("utf-8"))
 
 
@@ -332,7 +348,8 @@ def parse_payload(text) -> dict:
         body = json.loads(unb64u(t).decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise ValueError("that isn't an Omni pairing code")
-    if not isinstance(body, dict) or body.get("v") != 1:
+    v = body.get("v") if isinstance(body, dict) else None
+    if v not in (1, 2) or isinstance(v, bool):
         raise ValueError("that isn't an Omni pairing code")
     pk, code = body.get("pk"), str(body.get("c", ""))
     if not is_pubkey(pk) or not (len(code) == 6 and code.isdigit()):
@@ -342,8 +359,23 @@ def parse_payload(text) -> dict:
         host, port = split_hostport(str(a))
         if host:
             addrs.append((host, port))
-    return {"pubkey": pk, "mesh_key": unb64u(body.get("mk", ""), 32), "code": code, "addrs": addrs,
-            "name": clean_name(body.get("n"))}
+    out = {"v": v, "pubkey": pk, "code": code, "addrs": addrs, "name": clean_name(body.get("n"))}
+    if v == 2:
+        # v2 is never read under v1 rules: a v2 body carrying "mk" is refused, not half-trusted.
+        if "mk" in body:
+            raise ValueError("that pairing code is damaged")
+        try:
+            out.update(mode="qr2", mesh_key=None, offer_secret=unb64u(body.get("s", ""), OFFER_SECRET_LEN))
+        except ValueError:
+            raise ValueError("that pairing code is damaged")
+    else:
+        # v1 (daemons before 8.37.0): carried the mesh key itself. Still accepted, unchanged, until the
+        # transition is ruled; the exchange then checks the sealed key against it as before.
+        try:
+            out.update(mode="qr", mesh_key=unb64u(body.get("mk", ""), 32), offer_secret=None)
+        except ValueError:
+            raise ValueError("that pairing code is damaged")
+    return out
 
 
 def split_hostport(text: str, default_port: int = 5005):
@@ -378,12 +410,19 @@ def normalize_code(code) -> str:
 
 # --------------------------------------------------------------------------- pairing crypto
 
-def pair_secret(mode: str, salt: bytes, code: str, mesh_key: bytes = None, iters: int = PBKDF2_ITERS) -> bytes:
+def pair_secret(mode: str, salt: bytes, code: str, mesh_key: bytes = None, iters: int = PBKDF2_ITERS,
+                offer_secret: bytes = None) -> bytes:
     if mode == "code":
         return hashlib.pbkdf2_hmac("sha256", code.encode("ascii"), PAIR_DOMAIN + salt, iters, 32)
+    if mode == "qr2":
+        if not isinstance(offer_secret, (bytes, bytearray)) or len(offer_secret) != OFFER_SECRET_LEN:
+            raise ValueError("qr2 needs the 16-byte offer secret")
+        return _hmac(bytes(offer_secret), PAIR_DOMAIN, b"qr2", salt, code)
     if mode == "qr":
+        if not isinstance(mesh_key, (bytes, bytearray)) or len(mesh_key) != 32:
+            raise ValueError("qr needs the 32-byte mesh key")
         return _hmac(mesh_key, PAIR_DOMAIN, b"qr", salt, code)
-    raise ValueError("mode must be code or qr")
+    raise ValueError("mode must be code, qr or qr2")
 
 
 def pair_transcript(mode, eb, nb, ea, na, salt, sid) -> bytes:

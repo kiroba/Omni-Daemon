@@ -182,7 +182,7 @@ import http.client
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "8.36.3"
+VERSION = "8.37.0"
 # v8.28.0: optional features this node serves, listed in GET :9100/api/v1/telemetry/node-health "features"
 # so an app can probe one without trial requests. Older nodes have no "features" key (treat as []).
 NODE_FEATURES = []
@@ -3596,7 +3596,8 @@ def pair_offer_create(data) -> tuple:
     offer = qm.PairOffer(ttl)
     STATE.pair_offer = offer            # one offer at a time: a new one replaces the old
     addrs = offer_addresses(get_local_ip(), qm.private_addresses, tailscale_ip(), P2P_SYNC_PORT)
-    payload = qm.offer_payload(STATE.node_id, offer.mesh_key, offer.code, addrs, qm.node_name())
+    # v8.37.0 invitation v2: the QR carries a one-time offer secret, never the mesh key.
+    payload = qm.offer_payload(STATE.node_id, offer.qr_secret, offer.code, addrs, qm.node_name())
     offer.payload, offer.addrs = payload, addrs
     TELEMETRY.inc("pair_offers")
     return pair_offer_view(), 200
@@ -3641,8 +3642,8 @@ def answer_pair(data, ip: str) -> tuple:
     try:
         if data.get("step") == 1:
             mode = data.get("mode")
-            if mode not in ("code", "qr"):
-                return {"status": "ERROR", "message": "mode must be code or qr"}, 400
+            if mode not in qm.PAIR_MODES:
+                return {"status": "ERROR", "message": "mode must be code, qr or qr2"}, 400
             eb, nb = qm.unb64u(data.get("eb", ""), 32), qm.unb64u(data.get("nb", ""), 16)
             esk, ea = qm.x25519_pair()
             na, sid = secrets.token_bytes(16), secrets.token_hex(16)
@@ -3711,7 +3712,8 @@ def _pair_exchange(host: str, port: int, mode: str, code: str, qr: dict = None) 
     if not 50_000 <= iters <= 2_000_000:
         raise OSError("the other device asked for an unsafe key setting")
     th = qm.pair_transcript(mode, eb, nb, ea, na, salt, sid)
-    secret = qm.pair_secret(mode, salt, code, qr["mesh_key"] if qr else None, iters)
+    secret = qm.pair_secret(mode, salt, code, qr.get("mesh_key") if qr else None, iters,
+                            offer_secret=qr.get("offer_secret") if qr else None)
     k_mac, k_enc = qm.pair_keys(secret, qm.x25519_shared(esk, ea), th)
     name = qm.node_name()
     c2, raw = _raw_post(host, port, "/p2p/pair", json.dumps(
@@ -3736,7 +3738,9 @@ def _pair_exchange(host: str, port: int, mode: str, code: str, qr: dict = None) 
     if qr and pk != qr["pubkey"]:
         raise OSError("the device that answered isn't the one in the QR code")
     mk = qm.unseal(k_enc, str(r2.get("box", "")), th)
-    if len(mk) != 32 or (qr and mk != qr["mesh_key"]):
+    # v1 QR: the sealed key must equal the one the QR carried. v2 QR / code: the sealed box is the only
+    # place the mesh key exists, authenticated by K (offer secret or code + X25519) and A's signature.
+    if len(mk) != 32 or (qr and qr.get("mesh_key") is not None and mk != qr["mesh_key"]):
         raise OSError("bad mesh key from the other device")
     entry = STATE.paired.add(pk, mk, their_name, host, their_port)
     on_paired(pk, their_name)
@@ -3769,7 +3773,7 @@ def pair_accept(data) -> tuple:
     try:
         if data.get("payload"):
             qr = qm.parse_payload(data["payload"])
-            mode, code = "qr", qr["code"]
+            mode, code = qr["mode"], qr["code"]          # "qr2" for v2 invitations, "qr" for v1
             # v8.33.5: devices heard on this LAN first (their beacon came from a working address), then
             # the QR's. _pair_exchange still checks the answer is the QR's device.
             targets = targets or pair_target_order(_pair_targets_heard(0), qr["addrs"])
@@ -3802,6 +3806,8 @@ def pair_accept(data) -> tuple:
         import omni_node_words
         return {"status": "ERROR", "message": omni_node_words.PAIR_UNREACHABLE, "tried": detail}, 502
     return {"status": "ERROR", "message": f"Couldn't pair: {last}", "tried": detail}, 502
+
+NODE_FEATURES.append("pair_invite_v2")   # v8.37.0: pairing QR carries no mesh key (offer secret + sealed key)
 
 def pair_target_order(heard: list, qr_addrs: list) -> list:
     """Heard first, then the QR's, no repeats."""

@@ -36,14 +36,27 @@ node-health (`:9100`) carries `"quiet": {"mode", "active", "paired", "online", "
 
 **The exchange** (over `:5005`, path `/p2p/pair`, reachable only while an offer is open):
 
-1. B → A: `{step 1, mode: code|qr, eb (X25519), nb}`. A answers `{sid, ea, na, salt, iters}`.
+1. B → A: `{step 1, mode: code|qr2|qr, eb (X25519), nb}`. A answers `{sid, ea, na, salt, iters}`.
 2. Both derive `secret`: PBKDF2-HMAC-SHA256(code, salt, 200,000 rounds) for a typed code, or
-   HMAC(mesh key from the QR, salt, code) for a scanned/pasted payload. `K = HMAC(secret, X25519(eb, ea) || transcript)`.
+   HMAC(one-time offer secret `s` from the QR, "qr2", salt, code) for a scanned/pasted v2 payload
+   (mode `qr2`, v8.37.0+). Mode `qr` (HMAC under the v1 QR's mesh key) is kept so v1 QRs from older
+   daemons still pair. `K = HMAC(secret, X25519(eb, ea) || transcript)`; the mode is in the transcript.
 3. B → A: `{step 2, pk_B, port, name, Ed25519 sig over the transcript, MAC_K("B", ...)}`. A checks the MAC
    first. Wrong: 403 with attempts left; the 5th wrong code locks the offer (410) and counts toward the
    IP block below. Right: A stores B and answers `{pk_A, port, name, sig, MAC_K("A", ...), AES-GCM_K(mesh key)}`.
 4. B checks A's MAC (A knows the code too), A's signature, for QR mode that A's key is the one in the QR,
-   decrypts the mesh key and stores A.
+   decrypts the mesh key and stores A. (For a v1 QR it also checks the sealed key equals the QR's.)
+
+**The QR payload (invitation v2, v8.37.0).** `omni://pair?p=<base64url JSON>`:
+`{"v": 2, "pk": node pubkey, "s": one-time 16-byte offer secret, "c": 6-digit code, "a": up to 6 host:port,
+"n": display name}`. **No mesh key.** The mesh key is generated on the offering node and only ever crosses
+the wire AES-GCM-sealed under `K` in step 3, after both sides have proved the offer secret/code and
+signed the transcript. `s` lives and dies with the offer (expiry, 5-attempt lock, single use), so a
+photographed or forwarded QR is worth nothing once the offer ends. A v2 body carrying an `mk` field, or
+any version other than 1 or 2, is refused. v1 (`{"v": 1, ..., "mk": ...}`, daemons before 8.37.0) still
+parses and pairs exactly as before; when v1 stops being accepted is an open ruling. A daemon older than
+8.37.0 scanning a v2 QR refuses it ("that isn't an Omni pairing code"): type the 6-digit code instead.
+Feature flag: `pair_invite_v2` in node-health `features`.
 
 Each pairing gets a fresh 32-byte mesh key. Stored in `~/.omni/paired_peers.json` (`OMNI_PAIRED_PEERS_FILE`
 to move it): pubkey, mesh key, name, last address. Owner-only: `0600` on POSIX, an owner-only ACL via
@@ -114,8 +127,13 @@ or a reachable public address keeps working without beacons.
   spoofing on your Wi-Fi) while the code shows, posing as the device showing it, receives a MAC they can
   attack offline: 10^6 codes x 200k rounds. To use it they must finish within the ~15 s the typing device
   waits, which takes a lot of compute, but it is possible. A passive listener learns nothing (ephemeral
-  X25519). Scanning or pasting the QR payload uses its 32-byte key instead and doesn't have this weakness,
-  so prefer it.
+  X25519). Scanning or pasting the QR payload uses its 16-byte one-time offer secret instead (v1: the
+  32-byte mesh key) and doesn't have this weakness, so prefer it.
+* **Meshes paired from a v1 QR (before 8.37.0).** That QR carried the pairing's long-term mesh key. If a
+  v1 QR was ever photographed, screenshotted or shared, whoever holds it can recognise that pairing's
+  beacons and pass its :5005 MAC gate (they still can't impersonate a node key). Upgrading does not
+  change keys already stored; re-pairing (remove + pair again) gives a fresh key. See the v1 transition
+  notes in the PR.
 * The "pairing open" beacon shows that some Omni node is pairing at that IP while the code shows.
 * Traffic after authentication is plain HTTP: the session MAC stops tampering and injection, but a LAN
   sniffer can read the (already signed, already public-to-the-mesh) events being synced, and see the
